@@ -25,16 +25,26 @@ describe("chunkPercent", () => {
     expect(chunkPercent(work(0), 2000)).toBeNull();
   });
 
-  it("is the share of the expected time that has passed", () => {
+  it("starts at 0 and climbs to about 80% at the expected time", () => {
     expect(chunkPercent(work(2000), 1000)).toBe(0);
-    expect(chunkPercent(work(2000), 1920)).toBe(46);
-    expect(chunkPercent(work(2000), 1999)).toBe(49);
+    expect(chunkPercent(work(2000), 2000)).toBe(57);
+    expect(chunkPercent(work(2000), 3000)).toBe(80);
   });
 
-  it("stays at 99 while the chunk runs late", () => {
-    expect(chunkPercent(work(2000), 2990)).toBe(99);
-    expect(chunkPercent(work(2000), 3000)).toBe(99);
-    expect(chunkPercent(work(2000), 60000)).toBe(99);
+  it("keeps creeping up while the chunk runs late, without reaching 95", () => {
+    const late = [4000, 5000, 7000, 11000, 60000].map((now) => chunkPercent(work(2000), now)!);
+    expect(late).toEqual([89, 92, 94, 94, 94]);
+    for (let i = 1; i < late.length; i++) expect(late[i]).toBeGreaterThanOrEqual(late[i - 1]);
+    expect(Math.max(...late)).toBeLessThan(95);
+  });
+
+  it("never goes down as time passes", () => {
+    let last = 0;
+    for (let now = 1000; now <= 20000; now += 50) {
+      const p = chunkPercent(work(2000), now)!;
+      expect(p).toBeGreaterThanOrEqual(last);
+      last = p;
+    }
   });
 
   it("does not go below 0", () => {

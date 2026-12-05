@@ -25,13 +25,23 @@ export function chunkCovers(work: LiveChunkWork, at: number): boolean {
   return at >= work.start && at < work.end;
 }
 
+// The percent slows as it climbs and never reaches this, so a chunk slower than expected
+// keeps creeping up instead of stopping at a number.
+const PERCENT_CEILING = 95;
+// How fast it climbs: 80% at the expected time, 89% at one and a half times it, 94% from
+// three times it.
+const PERCENT_RATE = 1.85;
+
 // How far along the chunk is at `now`, as a whole percent, or null without an estimate.
-// Stops at 99: a chunk that takes longer than expected is not done until its subtitles
-// arrive, and then the placeholder goes away.
+// An estimate from earlier chunks, not measured progress: chunk times vary a lot, so the
+// count eases off towards the end rather than promising when it will be done. The
+// placeholder goes away when the subtitles arrive.
 export function chunkPercent(work: LiveChunkWork, now: number): number | null {
   if (work.expectedMs === null || work.expectedMs <= 0) return null;
-  const percent = Math.floor(((now - work.startedAt) / work.expectedMs) * 100);
-  return Math.min(99, Math.max(0, percent));
+  const share = Math.max(0, (now - work.startedAt) / work.expectedMs);
+  const percent = Math.floor(PERCENT_CEILING * (1 - Math.exp(-PERCENT_RATE * share)));
+  // Very late, the curve rounds up to the ceiling itself.
+  return Math.min(PERCENT_CEILING - 1, percent);
 }
 
 // "Generating subtitles..." without a percent, "Generating subtitles 46%" with one.

@@ -173,29 +173,46 @@ struct LiveChunkStart {
     // next chunk, so the chunk can end up covering a little less.
     start: f64,
     end: f64,
-    // How long the chunk is expected to take, transcription and translation together,
-    // from how long the last ones took with the same model and translation target; None
+    // How long the chunk is expected to take, transcription and translation together:
+    // the median of the last chunks with the same model and translation target. None
     // until one has been timed.
     expected_ms: Option<u64>,
 }
 
-// How long a chunk took with a model and translation target, for LiveChunkStart. Per
-// chunk rather than per second of audio, since Whisper pads every chunk to 30 s. Kept
+// How long the last chunks took with a model and translation target, for LiveChunkStart.
+// Per chunk rather than per second of audio, since Whisper pads every chunk to 30 s. Kept
 // across sessions, since a seek starts a new session and that is when the viewer waits.
 struct ChunkPace {
     model_path: String,
     translate_to: Option<String>,
-    ms: f64,
+    // Oldest first, at most PACE_SAMPLES.
+    recent_ms: Vec<u64>,
 }
 
 static CHUNK_PACE: Mutex<Option<ChunkPace>> = Mutex::new(None);
 
-// Averages a chunk's time with the previous estimate, so one unusually slow or fast chunk
-// does not swing it too far.
-fn blend_pace(previous: Option<f64>, measured_ms: f64) -> f64 {
-    match previous {
-        Some(previous) => (previous + measured_ms) / 2.0,
-        None => measured_ms,
+// How many chunk times the estimate is taken from. Chunk times vary a lot (from half to
+// twice the usual), so the median of several is used: one unusually fast or slow chunk
+// does not move it.
+const PACE_SAMPLES: usize = 7;
+
+// The middle value, or the mean of the two middle ones; None when empty.
+fn median_ms(times: &[u64]) -> Option<u64> {
+    let mut sorted = times.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    match sorted.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(sorted[mid]),
+        _ => Some((sorted[mid - 1] + sorted[mid]) / 2),
+    }
+}
+
+// Adds a chunk time, dropping the oldest beyond PACE_SAMPLES.
+fn push_recent(times: &mut Vec<u64>, ms: u64) {
+    times.push(ms);
+    if times.len() > PACE_SAMPLES {
+        times.remove(0);
     }
 }
 
@@ -413,26 +430,29 @@ impl Job {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    // The CHUNK_PACE entry for this session's model and translation target, if timed.
-    fn chunk_pace(&self, pace: &Option<ChunkPace>) -> Option<f64> {
-        pace.as_ref()
-            .filter(|p| p.model_path == self.model_path && p.translate_to == self.translate_to)
-            .map(|p| p.ms)
+    // Whether the CHUNK_PACE entry is for this session's model and translation target.
+    fn same_pace(&self, pace: &ChunkPace) -> bool {
+        pace.model_path == self.model_path && pace.translate_to == self.translate_to
     }
 
     fn expected_chunk_ms(&self) -> Option<u64> {
         let pace = CHUNK_PACE.lock().unwrap_or_else(|e| e.into_inner());
-        self.chunk_pace(&pace).map(|ms| ms.round() as u64)
+        pace.as_ref().filter(|p| self.same_pace(p)).and_then(|p| median_ms(&p.recent_ms))
     }
 
+    // Another model or translation target starts the times afresh.
     fn record_chunk_ms(&self, ms: u64) {
         let mut pace = CHUNK_PACE.lock().unwrap_or_else(|e| e.into_inner());
-        let ms = blend_pace(self.chunk_pace(&pace), ms as f64);
-        *pace = Some(ChunkPace {
-            model_path: self.model_path.clone(),
-            translate_to: self.translate_to.clone(),
-            ms,
-        });
+        match pace.as_mut().filter(|p| self.same_pace(p)) {
+            Some(p) => push_recent(&mut p.recent_ms, ms),
+            None => {
+                *pace = Some(ChunkPace {
+                    model_path: self.model_path.clone(),
+                    translate_to: self.translate_to.clone(),
+                    recent_ms: vec![ms],
+                })
+            }
+        }
     }
 
     // None when the session was cancelled while it waited for another load to finish.
@@ -1019,13 +1039,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_timed_chunk_sets_the_pace() {
-        assert_eq!(blend_pace(None, 1200.0), 1200.0);
+    fn median_of_chunk_times() {
+        assert_eq!(median_ms(&[]), None);
+        assert_eq!(median_ms(&[1200]), Some(1200));
+        assert_eq!(median_ms(&[3000, 1000]), Some(2000));
+        // One unusually fast or slow chunk does not move it.
+        assert_eq!(median_ms(&[16_000, 7_500, 21_000, 16_500, 36_000]), Some(16_500));
     }
 
     #[test]
-    fn later_chunks_average_with_the_pace() {
-        assert_eq!(blend_pace(Some(1000.0), 3000.0), 2000.0);
-        assert_eq!(blend_pace(Some(2000.0), 2000.0), 2000.0);
+    fn keeps_only_the_last_chunk_times() {
+        let mut times = Vec::new();
+        for ms in 1..=PACE_SAMPLES as u64 + 3 {
+            push_recent(&mut times, ms);
+        }
+        assert_eq!(times.len(), PACE_SAMPLES);
+        assert_eq!(times.first(), Some(&4));
+        assert_eq!(times.last(), Some(&(PACE_SAMPLES as u64 + 3)));
     }
 }
