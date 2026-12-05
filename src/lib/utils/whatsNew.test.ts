@@ -36,6 +36,15 @@ describe("whatsNewReleases", () => {
     expect(versions("4.1.0", null)).toEqual(["4.1", "4.0"]);
     // A stored value that is not a version.
     expect(versions("4.1.0", "abc")).toEqual(["4.1", "4.0"]);
+    // Not the format the app writes, even though it starts like one.
+    expect(versions("4.1.0", "4.1.invalid")).toEqual(["4.1", "4.0"]);
+    expect(versions("4.1.0", "4.1")).toEqual(["4.1", "4.0"]);
+    expect(versions("4.1.0", " 4.1.0")).toEqual(["4.1", "4.0"]);
+  });
+
+  it("reads pre-release versions as their feature version", () => {
+    expect(versions("4.1.0", "4.1.0-beta.1")).toEqual([]);
+    expect(versions("4.1.0", "4.0.0-beta.2")).toEqual(["4.1"]);
   });
 
   it("gives each version its summary and highlights", () => {

@@ -98,6 +98,10 @@ const RELEASES: WhatsNewRelease[] = [
 // did not record it), only this many of the newest feature versions are shown.
 const UNKNOWN_START_LIMIT = 2;
 
+// The format of the stored version: package.json's semver, e.g. "4.1.2" or "4.2.0-beta.1".
+// Checked whole, so "4.1.invalid" is not read as 4.1.
+const APP_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
 // "4.0" from "4.0.2".
 function featureVersion(version: string): string {
   return version.split(".").slice(0, 2).join(".");
@@ -125,11 +129,11 @@ export function whatsNewReleases(
     (r) => compareFeatureVersions(r.version, featureVersion(current)) <= 0,
   );
   if (lastSeen === null && !existingUser) return [];
-  const last = lastSeen === null ? null : featureVersion(lastSeen);
-  // Not known, or a stored value that is not a version: the newest few. Closing the
-  // screen stores the right version.
-  if (last === null || Number.isNaN(compareFeatureVersions(last, last))) {
+  // Not known, or a stored value not in the format the app writes: the newest few.
+  // Closing the screen stores the right version.
+  if (lastSeen === null || !APP_VERSION.test(lastSeen)) {
     return upToCurrent.slice(0, UNKNOWN_START_LIMIT);
   }
+  const last = featureVersion(lastSeen);
   return upToCurrent.filter((r) => compareFeatureVersions(r.version, last) > 0);
 }
