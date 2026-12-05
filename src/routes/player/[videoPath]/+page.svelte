@@ -1459,7 +1459,9 @@
   }
 
   function flashVolumeMenu() {
-    // The open menu holds the controls up; they hide shortly after it closes.
+    // The key press shows the controls for a moment. Outside PiP the open menu also holds
+    // them up until it closes; in PiP, which hides the menu, the activity alone does.
+    controls.activity("volume key");
     showVolumeMenu = true;
     clearTimeout(volumeMenuAutoTimer);
     volumeMenuAutoTimer = setTimeout(() => {
