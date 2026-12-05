@@ -52,7 +52,7 @@
   // in parentheses is dropped only when it names a sound, since backing vocals are often
   // written as "(oh, oh)".
   const SOUND_WORDS =
-    /\b(music|musical|instrumental|applause|laugh(s|ing|ter)?|cheer(s|ing)?|clap(s|ping)?|sigh(s|ing)?|silence|inaudible|indistinct|humming|whistling|static|noise|bell(s)?|drum(s)?|guitar|piano)\b/i;
+    /\b(music|musical|instrumental|applause|laugh(s|ing|ter)?|cheer(s|ing)?|clap(s|ping)?|sigh(s|ing)?|silence|inaudible|indistinct|humming|whistling|static|noise(s)?|bell(s)?|drum(s)?|guitar|piano|sound(s)?|footsteps|breath(s|ing)?|cough(s|ing)?|gasp(s|ing)?|scream(s|ing)?|crowd noise|ringing|groan(s|ing)?|vocali[sz]ing|speaking|foreign|chatter(ing)?|explosion(s)?|beeps?|sniff(s|ing)?|grunt(s|ing)?)\b/i;
 
   function isSoundTag(tag: string): boolean {
     return tag.startsWith("[") || SOUND_WORDS.test(tag);

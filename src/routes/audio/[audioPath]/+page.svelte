@@ -394,14 +394,19 @@
     }
     const model = liveModel || livePreferredModel;
     if (!liveKey || !liveDirty || !model) return;
+    const key = liveKey;
     liveDirty = false;
     invoke('save_live_cache', {
-      ...liveKey,
+      ...key,
       model,
       ranges: $state.snapshot(liveRanges),
       cues: $state.snapshot(liveCues),
       originalCues: $state.snapshot(liveOriginalCues),
-    }).catch((err) => console.warn('Failed to save live lyrics cache:', err));
+    }).catch((err) => {
+      console.warn('Failed to save live lyrics cache:', err);
+      // Still the same song: try again with the next save, which sends everything so far.
+      if (liveKey === key) scheduleLiveSave();
+    });
   }
 
   // The untranslated lines go under the translated ones only with "Show original
