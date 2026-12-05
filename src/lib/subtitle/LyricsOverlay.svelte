@@ -4,25 +4,33 @@
   // fades, the next waits dimmed below. Instrumental breaks show three dots that fill
   // as the next line approaches.
   //
-  // Whisper gives one time span per line, not per word, so the word timing is an
-  // estimate: the line's span is shared out by word length.
+  // Words light up at the times Whisper gave for them (`words`). Without those (a
+  // translation, or an old cache) the line's span is shared out by word length.
   //
-  // The parent sets --beat (0..1, bass energy) and --hue (the visualizer's colour) on an
-  // ancestor, so the glow pulses with the music and matches the backdrop.
+  // Kept light for slower machines: nothing re-renders every frame. A frame loop reads
+  // the time and changes state only when the line, the number of words sung or the
+  // quarter second changes; each word then fades in by CSS over its own duration. The
+  // beat pulse is a transform written straight onto the current line.
+  //
+  // The parent sets --hue (the visualizer's colour) on an ancestor for the glow.
   import { onMount } from "svelte";
   import type { VttCue } from "./vttParser";
 
   interface Props {
     cues: VttCue[];
+    // Each word with Whisper's timing, in the language of `cues`; empty if not known.
+    words?: VttCue[];
     // Untranslated lines while the lyrics are translated; shown small under each line.
     originalCues?: VttCue[];
     // The audio's position, read every frame.
     getTime: () => number;
+    // Kick strength, 0 to 1, read every frame; the current line pulses with it.
+    getBeat?: () => number;
     // Shown when no lyric is ready for this moment: loading, listening, an error.
     status?: string | null;
   }
 
-  let { cues, originalCues = [], getTime, status = null }: Props = $props();
+  let { cues, words = [], originalCues = [], getTime, getBeat, status = null }: Props = $props();
 
   interface Word {
     text: string;
@@ -33,14 +41,17 @@
     key: string;
     start: number;
     end: number;
-    text: string;
     words: Word[];
   }
 
   // How long a line stays up after it ends when nothing follows straight away.
   const HOLD_SECS = 2;
-  // A line lights up this much before its cue starts, so the eye is there in time.
-  const LEAD_SECS = 0.2;
+  // A line comes up this much before it is sung, so the eye is there in time.
+  const LINE_LEAD_SECS = 0.25;
+  // A word lights up this much before Whisper's start time; its fade takes a moment.
+  const WORD_LEAD_SECS = 0.06;
+  // A gap this long between two sung words starts a new line.
+  const PAUSE_SECS = 0.7;
   // How far ahead the next line is previewed.
   const PREVIEW_SECS = 8;
   // Scale of the lines before and after the current one.
@@ -68,38 +79,113 @@
     return /^[([][^)\]]*[)\]]$/.test(stripped) && isSoundTag(stripped) ? "" : stripped;
   }
 
-  function toLine(cue: VttCue): Line | null {
-    const text = cleanText(cue.text);
-    if (!text) return null;
-    const tokens = text.split(" ");
-    // Most cues end with a breath or a held note; the words fill the first 90%.
+  // Characters that count when lining words up with the cue text.
+  function letters(text: string): number {
+    return text.replace(/[\s♪♫🎵🎶]/gu, "").length;
+  }
+
+  // Times each token of a cue from Whisper's words. Tokens and words usually match one to
+  // one; where they do not (punctuation, languages written without spaces) a token takes
+  // its times from the words under its characters.
+  function timeTokens(tokens: string[], cueWords: VttCue[]): Word[] | null {
+    const timed = cueWords.filter((w) => letters(w.text) > 0);
+    if (timed.length === 0) return null;
+    const wordChars = timed.map((w) => letters(w.text));
+    const wordTotal = wordChars.reduce((a, b) => a + b, 0);
+    const tokenTotal = tokens.reduce((a, t) => a + Math.max(1, letters(t)), 0);
+    const scale = wordTotal / tokenTotal;
+
+    // The time at character position `pos` (0..wordTotal) of the words. A position on
+    // the boundary between two words is the next word's start for a token's start, and
+    // the word before's end for a token's end, so pauses between words are kept.
+    const timeAt = (pos: number, isEnd: boolean): number => {
+      let at = 0;
+      for (let i = 0; i < timed.length; i++) {
+        const next = at + wordChars[i];
+        if ((isEnd ? pos <= next + 1e-9 : pos < next - 1e-9) || i === timed.length - 1) {
+          const w = timed[i];
+          const f = wordChars[i] ? Math.min(1, Math.max(0, (pos - at) / wordChars[i])) : 0;
+          return w.start + f * (w.end - w.start);
+        }
+        at = next;
+      }
+      return timed[timed.length - 1].end;
+    };
+
+    let pos = 0;
+    return tokens.map((text) => {
+      const len = Math.max(1, letters(text));
+      const start = timeAt(pos * scale, false);
+      pos += len;
+      const end = Math.max(start, timeAt(pos * scale, true));
+      return { text, start, end };
+    });
+  }
+
+  // Shares the cue's span out by word length, for cues without word timing. Most cues end
+  // with a breath or a held note, so the words fill the first 90%.
+  function estimateTokens(tokens: string[], cue: VttCue): Word[] {
     const span = Math.max(0.4, (cue.end - cue.start) * 0.9);
-    const weights = tokens.map((t) => t.replace(/[^\p{L}\p{N}]/gu, "").length + 1);
+    const weights = tokens.map((t) => letters(t) + 1);
     const total = weights.reduce((a, b) => a + b, 0);
     let at = cue.start;
-    const words = tokens.map((t, i) => {
+    return tokens.map((text, i) => {
       const len = (span * weights[i]) / total;
-      const word = { text: t, start: at, end: at + len };
+      const word = { text, start: at, end: at + len };
       at += len;
       return word;
     });
-    return { key: cue.start.toFixed(2), start: cue.start, end: cue.end, text, words };
   }
 
-  // Keyed by start time, so rows keep their identity as new cues arrive. Cues can share a
-  // start (Whisper clamps timestamps that step back, and CJK cues are often one word
-  // each), so a repeated start gets a counter to stay unique.
+  // Splits a cue at long pauses, so each line is one sung phrase. Pieces of one word are
+  // kept with their neighbour rather than shown alone.
+  function splitAtPauses(tokens: Word[]): Word[][] {
+    const parts: Word[][] = [[]];
+    tokens.forEach((t, i) => {
+      const prev = tokens[i - 1];
+      if (prev && t.start - prev.end >= PAUSE_SECS) parts.push([]);
+      parts[parts.length - 1].push(t);
+    });
+    const merged: Word[][] = [];
+    for (const part of parts) {
+      const last = merged[merged.length - 1];
+      if (last && (part.length < 2 || last.length < 2)) last.push(...part);
+      else merged.push(part);
+    }
+    return merged;
+  }
+
   let lines = $derived.by(() => {
+    const sortedWords = [...words].sort((a, b) => a.start - b.start);
     const seen = new Map<string, number>();
     const out: Line[] = [];
-    for (const cue of cues) {
-      const line = toLine(cue);
-      if (!line) continue;
-      const count = seen.get(line.key) ?? 0;
-      seen.set(line.key, count + 1);
-      if (count > 0) line.key = `${line.key}#${count}`;
-      out.push(line);
-    }
+    cues.forEach((cue, c) => {
+      const text = cleanText(cue.text);
+      if (!text) return;
+      const tokens = text.split(" ");
+      // The words of this cue: from its start up to where the next cue starts.
+      const next = cues[c + 1]?.start ?? Infinity;
+      const cueWords = sortedWords.filter(
+        (w) => w.start >= cue.start - 0.05 && w.start < Math.min(next - 0.05, cue.end + 0.5),
+      );
+      const timed = timeTokens(tokens, cueWords);
+      const parts = timed ? splitAtPauses(timed) : [estimateTokens(tokens, cue)];
+      for (const part of parts) {
+        if (part.length === 0) continue;
+        let key = part[0].start.toFixed(2);
+        // Cues can share a start (Whisper clamps timestamps that step back), so a repeated
+        // one gets a counter to stay unique.
+        const count = seen.get(key) ?? 0;
+        seen.set(key, count + 1);
+        if (count > 0) key = `${key}#${count}`;
+        out.push({
+          key,
+          start: part[0].start,
+          end: timed ? part[part.length - 1].end : cue.end,
+          words: part,
+        });
+      }
+    });
     return out;
   });
 
@@ -111,7 +197,7 @@
 
   function originalFor(line: Line): string | null {
     const match = originals.find((o) => o.start < line.end && o.end > line.start);
-    return match && match.text !== line.text ? match.text : null;
+    return match ? match.text : null;
   }
 
   // The last line starting at or before `t`, or -1.
@@ -131,16 +217,45 @@
     return found;
   }
 
-  let now = $state(0);
+  // The line being sung at `t`, or -1 during a break.
+  function currentAt(t: number): number {
+    const i = lineIndexAt(t + LINE_LEAD_SECS);
+    return i >= 0 && t < lines[i].end + HOLD_SECS ? i : -1;
+  }
+
+  // Set by the frame loop, and only when they change: the line being sung, how many of
+  // its words have been sung, and the time to the quarter second (for previews and dots).
+  let current = $state(-1);
+  let sung = $state(0);
+  let tick = $state(0);
+
+  let root: HTMLDivElement;
+  const reducedMotion =
+    typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   onMount(() => {
     let frame = 0;
-    const tick = () => {
+    let lastScale = 1;
+    const loop = () => {
       const t = getTime();
-      if (Math.abs(t - now) > 0.008) now = t;
-      frame = requestAnimationFrame(tick);
+      const idx = currentAt(t);
+      const count = idx >= 0 ? lines[idx].words.filter((w) => w.start <= t + WORD_LEAD_SECS).length : 0;
+      const quarter = Math.floor(t * 4) / 4;
+      if (idx !== current) current = idx;
+      if (count !== sung) sung = count;
+      if (quarter !== tick) tick = quarter;
+
+      if (getBeat && !reducedMotion) {
+        const scale = 1 + Math.min(1, Math.max(0, getBeat())) * 0.03;
+        if (Math.abs(scale - lastScale) > 0.001) {
+          const el = root?.querySelector<HTMLElement>(".row-current .line");
+          if (el) el.style.transform = `scale(${scale.toFixed(4)})`;
+          lastScale = scale;
+        }
+      }
+      frame = requestAnimationFrame(loop);
     };
-    tick();
+    loop();
     return () => cancelAnimationFrame(frame);
   });
 
@@ -151,13 +266,10 @@
     | { kind: "status"; key: string; text: string };
 
   let items = $derived.by((): Item[] => {
-    const t = now + LEAD_SECS;
-    const i = lineIndexAt(t);
-    const at = i >= 0 ? lines[i] : null;
-    const current = at && now < at.end + HOLD_SECS ? i : -1;
+    const now = tick;
     const out: Item[] = [];
 
-    if (current >= 0) {
+    if (current >= 0 && current < lines.length) {
       const prev = lines[current - 1];
       if (prev && now - prev.end < 12) out.push({ kind: "line", key: prev.key, role: "prev", line: prev });
       out.push({ kind: "line", key: lines[current].key, role: "current", line: lines[current] });
@@ -168,6 +280,8 @@
       return out;
     }
 
+    const i = lineIndexAt(now + LINE_LEAD_SECS);
+    const at = i >= 0 ? lines[i] : null;
     const next = lines[i + 1];
     if (status) {
       out.push({ kind: "status", key: "status", text: status });
@@ -205,28 +319,25 @@
     return result;
   });
 
-  // 0 before the word is sung, 1 once it has been.
-  function wordProgress(word: Word, role: Role): number {
-    if (role === "prev") return 1;
-    if (role === "next") return 0;
-    const len = Math.max(0.16, word.end - word.start);
-    return Math.min(1, Math.max(0, (now + LEAD_SECS - word.start) / len));
+  // How long a word takes to light up: its own length, within reason.
+  function fadeSecs(word: Word): string {
+    return Math.min(0.6, Math.max(0.12, word.end - word.start)).toFixed(2);
   }
 
-  // Rows fade and focus in, and blur away as they leave.
+  // Rows fade in from below and out upwards. Opacity and position only: animating blur
+  // is too heavy for slower machines.
   function rowFade(_node: Element, { rise = 1 }: { rise?: number } = {}) {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    if (reducedMotion) {
       return { duration: 300, css: (t: number) => `opacity: ${t};` };
     }
     return {
-      duration: 650,
-      css: (t: number, u: number) =>
-        `opacity: ${t}; filter: blur(${u * 10}px); translate: 0 ${u * 28 * rise}px;`,
+      duration: 500,
+      css: (t: number, u: number) => `opacity: ${t}; translate: 0 ${u * 24 * rise}px;`,
     };
   }
 </script>
 
-<div class="lyrics" aria-live="polite">
+<div class="lyrics" aria-live="polite" bind:this={root}>
   {#each items as item (item.key)}
     {@const place = placement[item.key] ?? { y: 0, scale: 1 }}
     <div
@@ -239,7 +350,11 @@
       {#if item.kind === "line"}
         <p class="line">
           {#each item.line.words as word, w (w)}
-            <span class="word" style="--p: {wordProgress(word, item.role)}">{word.text}</span>{" "}
+            <span
+              class="word"
+              class:sung={item.role === "prev" || (item.role === "current" && w < sung)}
+              style="--fade: {fadeSecs(word)}s">{word.text}</span
+            >{" "}
           {/each}
         </p>
         {#if item.role === "current"}
@@ -281,20 +396,13 @@
     text-align: center;
     transform-origin: 50% 50%;
     transition:
-      transform 0.8s cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 0.8s ease,
-      filter 0.8s ease;
+      transform 0.7s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.7s ease;
     will-change: transform, opacity;
   }
 
   .row-prev {
-    opacity: 0.32;
-    filter: blur(1.5px);
-  }
-
-  .row-next {
-    opacity: 0.9;
-    filter: blur(0.6px);
+    opacity: 0.3;
   }
 
   .line {
@@ -306,27 +414,33 @@
     color: #fff;
     text-wrap: balance;
     overflow-wrap: anywhere;
+    transform-origin: 50% 50%;
   }
 
-  /* The line being sung breathes with the bass. */
   .row-current .line {
-    transform: scale(calc(1 + var(--beat, 0) * 0.035));
-    transform-origin: 50% 50%;
+    will-change: transform;
   }
 
   .word {
     display: inline-block;
-    opacity: calc(0.26 + 0.74 * var(--p));
-    transform: translateY(calc((1 - var(--p)) * 0.1em));
-    text-shadow:
-      0 2px 18px rgba(0, 0, 0, 0.55),
-      0 0 calc(var(--p) * (14px + var(--beat, 0) * 26px))
-        hsla(var(--hue, 210), 95%, 66%, calc(var(--p) * 0.7));
+    opacity: 0.3;
+    transform: translateY(0.08em);
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.55);
+    transition:
+      opacity var(--fade, 0.2s) linear,
+      transform var(--fade, 0.2s) ease-out;
   }
 
-  .row-prev .word,
-  .row-next .word {
-    text-shadow: 0 2px 18px rgba(0, 0, 0, 0.55);
+  .word.sung {
+    opacity: 1;
+    transform: none;
+  }
+
+  /* The glow only on the line being sung; the lines around it stay plain. */
+  .row-current .word.sung {
+    text-shadow:
+      0 2px 14px rgba(0, 0, 0, 0.55),
+      0 0 18px hsla(var(--hue, 210), 95%, 66%, 0.6);
   }
 
   .original {
@@ -360,9 +474,11 @@
     border-radius: 50%;
     background: #fff;
     opacity: calc(0.25 + 0.75 * var(--p));
-    transform: scale(calc(0.8 + 0.35 * var(--p) + var(--beat, 0) * 0.25));
+    transform: scale(calc(0.8 + 0.35 * var(--p)));
     box-shadow: 0 0 calc(var(--p) * 18px) hsla(var(--hue, 210), 95%, 66%, calc(var(--p) * 0.8));
-    transition: opacity 0.2s linear;
+    transition:
+      opacity 0.25s linear,
+      transform 0.25s linear;
   }
 
   .dots.waiting .dot {
@@ -402,9 +518,9 @@
     .row {
       transition: opacity 0.3s ease;
     }
-    .row-current .line,
     .word {
       transform: none;
+      transition: opacity 0.15s linear;
     }
     .status,
     .dots.waiting .dot {

@@ -125,6 +125,10 @@
   let lyricsLayer = $state<HTMLElement | null>(null);
   let liveCues = $state<VttCue[]>([]);
   let liveOriginalCues = $state<VttCue[]>([]);
+  let liveWords = $state<VttCue[]>([]);
+  // Kick strength for the lyrics' pulse, written by the visualizer each frame.
+  let lyricsBeat = 0;
+  let lyricsHue = -1;
   let liveRanges = $state<CoveredRange[]>([]);
   let liveState = $state<LiveSubtitleStatus['state'] | null>(null);
   let liveError = $state<string | null>(null);
@@ -232,6 +236,7 @@
     liveSession = 0;
     liveCues = [];
     liveOriginalCues = [];
+    liveWords = [];
     liveRanges = [];
     liveState = null;
     liveError = null;
@@ -253,15 +258,19 @@
     liveSessionStart = 0;
     liveCues = [];
     liveOriginalCues = [];
+    liveWords = [];
     liveRanges = [];
     liveModel = '';
     liveDirty = false;
     try {
       const cached = await invoke<LiveCacheData | null>('load_live_cache', { ...key });
       if (!lyricsOn || liveKey !== key) return;
-      if (cached) {
+      // A cache without word timings (written before they were kept, or by the video
+      // player) is transcribed again, so the words light up when they are sung.
+      if (cached && (cached.cues.length === 0 || (cached.words?.length ?? 0) > 0)) {
         liveCues = cached.cues;
         liveOriginalCues = cached.original_cues;
+        liveWords = cached.words ?? [];
         liveRanges = cached.ranges;
         liveModel = cached.model;
       }
@@ -333,6 +342,7 @@
     if (!lyricsOn || chunk.session_id !== liveSession) return;
     liveCues = mergeCues(liveCues, chunk.cues, chunk.covered_start, chunk.covered_end);
     liveOriginalCues = mergeCues(liveOriginalCues, chunk.original_cues, chunk.covered_start, chunk.covered_end);
+    liveWords = mergeCues(liveWords, chunk.words ?? [], chunk.covered_start, chunk.covered_end);
     liveRanges = addRange(liveRanges, chunk.covered_start, chunk.covered_end);
     liveWorkerPos = chunk.covered_end;
     scheduleLiveSave();
@@ -402,6 +412,7 @@
       ranges: $state.snapshot(liveRanges),
       cues: $state.snapshot(liveCues),
       originalCues: $state.snapshot(liveOriginalCues),
+      words: $state.snapshot(liveWords),
     }).catch((err) => {
       console.warn('Failed to save live lyrics cache:', err);
       // Still the same song: try again with the next save, which sends everything so far.
@@ -555,11 +566,13 @@
     trebleEnergy += (currentTreble - trebleEnergy) * 0.2;
     bassFloor += (currentBass - bassFloor) * 0.03;
 
-    // The lyrics pulse on the kick and glow in the visualizer's colour.
-    if (lyricsLayer) {
-      const beat = Math.min(1, Math.max(0, (bassEnergy - bassFloor) * 4));
-      lyricsLayer.style.setProperty('--beat', beat.toFixed(3));
-      lyricsLayer.style.setProperty('--hue', (hueOffset % 360).toFixed(1));
+    // The lyrics pulse on the kick and glow in the visualizer's colour. The hue is only
+    // passed on every few degrees: a change restyles every word.
+    lyricsBeat = Math.min(1, Math.max(0, (bassEnergy - bassFloor) * 4));
+    const hue = Math.round((hueOffset % 360) / 6) * 6;
+    if (lyricsLayer && hue !== lyricsHue) {
+      lyricsHue = hue;
+      lyricsLayer.style.setProperty('--hue', String(hue));
     }
 
     // ── CLEAR & AMBIENT GLOW ──
@@ -643,8 +656,12 @@
 
       const binHue = hueOffset + (i / activeBins) * 90;
       ctx.strokeStyle = `hsla(${binHue}, 85%, 60%, ${0.3 + norm * 0.7})`;
-      ctx.shadowBlur = 4 + norm * 8; // Perf fix: Kept blur tight and constrained
-      ctx.shadowColor = `hsla(${binHue}, 90%, 65%, ${norm})`;
+      // The glow is the costliest part of the frame; behind the lyrics, which dim the
+      // visualizer anyway, it is left out so the words stay smooth.
+      if (!lyricsOn) {
+        ctx.shadowBlur = 4 + norm * 8; // Perf fix: Kept blur tight and constrained
+        ctx.shadowColor = `hsla(${binHue}, 90%, 65%, ${norm})`;
+      }
       ctx.lineWidth = Math.max(2, ((Math.PI * innerR) / activeBins) * 1.5);
 
       // Right side (forward)
@@ -1274,8 +1291,10 @@
         <p class="lyrics-title">{displayName}</p>
         <LyricsOverlay
                 cues={liveCues}
+                words={liveOriginalCues.length === 0 ? liveWords : []}
                 originalCues={lyricsOriginals}
                 getTime={() => audioEl?.currentTime ?? currentTime}
+                getBeat={() => lyricsBeat}
                 status={lyricsStatus}
         />
       </div>
@@ -1490,12 +1509,13 @@
   /* ── Lyrics mode: the visualizer steps back into a soft, dimmed backdrop ── */
   canvas,
   .title-overlay {
-    transition: opacity 0.9s ease, filter 0.9s ease, transform 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: opacity 0.9s ease, transform 0.9s cubic-bezier(0.22, 1, 0.36, 1);
   }
 
+  /* Dimmed and pushed back; no blur filter, which would redo a full-screen blur on
+     every frame the visualizer draws. */
   .root.lyrics-mode canvas {
-    opacity: 0.55;
-    filter: blur(3px) saturate(1.25);
+    opacity: 0.45;
     transform: scale(1.12);
   }
 
