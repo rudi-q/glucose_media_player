@@ -48,17 +48,24 @@
   const GAP_PX = 18;
 
   // Whisper marks music and sounds with symbols and bracketed tags; a line that is only
-  // that is not a lyric.
+  // such a tag is not a lyric. Square brackets are always Whisper's tags ([MUSIC]); a line
+  // in parentheses is dropped only when it names a sound, since backing vocals are often
+  // written as "(oh, oh)".
+  const SOUND_WORDS =
+    /\b(music|musical|instrumental|applause|laugh(s|ing|ter)?|cheer(s|ing)?|clap(s|ping)?|sigh(s|ing)?|silence|inaudible|indistinct|humming|whistling|static|noise|bell(s)?|drum(s)?|guitar|piano)\b/i;
+
+  function isSoundTag(tag: string): boolean {
+    return tag.startsWith("[") || SOUND_WORDS.test(tag);
+  }
+
   function cleanText(text: string): string {
-    return text
+    const stripped = text
       .replace(/<[^>]+>/g, "")
       .replace(/[♪♫🎵🎶]/gu, " ")
-      .replace(/[([][^)\]]*[)\]]/g, (tag, offset, whole) =>
-        whole.trim() === tag.trim() ? "" : tag,
-      )
       .replace(/^\s*-\s*/, "")
       .replace(/\s+/g, " ")
       .trim();
+    return /^[([][^)\]]*[)\]]$/.test(stripped) && isSoundTag(stripped) ? "" : stripped;
   }
 
   function toLine(cue: VttCue): Line | null {
@@ -79,9 +86,22 @@
     return { key: cue.start.toFixed(2), start: cue.start, end: cue.end, text, words };
   }
 
-  let lines = $derived(
-    cues.map(toLine).filter((l): l is Line => l !== null),
-  );
+  // Keyed by start time, so rows keep their identity as new cues arrive. Cues can share a
+  // start (Whisper clamps timestamps that step back, and CJK cues are often one word
+  // each), so a repeated start gets a counter to stay unique.
+  let lines = $derived.by(() => {
+    const seen = new Map<string, number>();
+    const out: Line[] = [];
+    for (const cue of cues) {
+      const line = toLine(cue);
+      if (!line) continue;
+      const count = seen.get(line.key) ?? 0;
+      seen.set(line.key, count + 1);
+      if (count > 0) line.key = `${line.key}#${count}`;
+      out.push(line);
+    }
+    return out;
+  });
 
   let originals = $derived(
     originalCues
@@ -195,6 +215,9 @@
 
   // Rows fade and focus in, and blur away as they leave.
   function rowFade(_node: Element, { rise = 1 }: { rise?: number } = {}) {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      return { duration: 300, css: (t: number) => `opacity: ${t};` };
+    }
     return {
       duration: 650,
       css: (t: number, u: number) =>

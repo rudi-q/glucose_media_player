@@ -145,6 +145,12 @@
   let liveSaveTimer: ReturnType<typeof setTimeout> | null = null;
   // Whether this player ever started a session, so closing it releases the model.
   let liveUsed = false;
+  // True while the cache loads or the start waits for the audio's position; a seek then
+  // needs nothing, since the worker starts from wherever playback is.
+  let liveLoading = false;
+  // Bumped by every toggle and on teardown, so a toggle still waiting on the model check
+  // cannot turn lyrics back on after a later toggle turned them off.
+  let lyricsIntent = 0;
 
   function newLiveRequest(): number {
     latestLiveRequest = nextLiveRequest();
@@ -184,12 +190,15 @@
   }
 
   async function toggleLyrics() {
+    const intent = ++lyricsIntent;
     if (lyricsOn) {
       disableLyrics();
       writeStorage(LYRICS_KEY, 'false');
       return;
     }
-    if (!(await liveModelInstalled())) {
+    const installed = await liveModelInstalled();
+    if (intent !== lyricsIntent) return;
+    if (!installed) {
       flashLyricsNotice('Live lyrics need a speech model. Download one in Settings.');
       return;
     }
@@ -229,6 +238,7 @@
     liveWorkerPos = 0;
     liveSessionStart = 0;
     liveStartWhenReady = false;
+    liveLoading = false;
     invoke('stop_live_subtitles', { unload, request: newLiveRequest() }).catch(() => {});
   }
 
@@ -236,6 +246,7 @@
   // is still missing from `time` onward.
   async function loadLiveSession(key: LiveCacheKey, time: number) {
     liveSession = 0;
+    liveLoading = true;
     invoke('stop_live_subtitles', { unload: false, request: newLiveRequest() }).catch(() => {});
     liveKey = key;
     liveWorkerPos = 0;
@@ -264,6 +275,7 @@
       liveStartWhenReady = true;
       return;
     }
+    liveLoading = false;
     startLiveAtPlayhead(audioEl.currentTime ?? time);
   }
 
@@ -350,7 +362,9 @@
     const time = audioEl.currentTime;
     livePlayheadSentAt = Date.now();
     invoke('update_live_subtitles_playhead', { time }).catch(() => {});
-    if (liveSession === 0) return;
+    // While the cache loads no worker is needed yet. After a start that found the rest of
+    // the song cached (no worker, liveSession 0), a seek into a gap still starts one.
+    if (liveLoading) return;
     const target = findRange(liveRanges, time)?.[1] ?? time;
     if (duration > 0 && target >= duration - 0.5) return;
     if (Math.abs(target - liveWorkerPos) > 0.5) startLiveAt(target);
@@ -1074,8 +1088,9 @@
 
     // Lyrics come back on if they were on for the last song and a model is still there.
     if (readStorage(LYRICS_KEY) === 'true') {
+      const intent = lyricsIntent;
       liveModelInstalled().then((installed) => {
-        if (installed && !lyricsDisposed && !lyricsOn) enableLyrics();
+        if (installed && intent === lyricsIntent && !lyricsOn) enableLyrics();
       });
     }
 
@@ -1136,6 +1151,7 @@
     return () => {
       listenersDisposed = true;
       lyricsDisposed = true;
+      lyricsIntent++;
       for (const fn of lyricsUnlisteners) fn();
       clearTimeout(lyricsNoticeTimer);
       if (lyricsOn) {
@@ -1389,7 +1405,10 @@
     }
     if (liveStartWhenReady) {
       liveStartWhenReady = false;
-      if (lyricsOn && liveKey) startLiveAtPlayhead(audioEl.currentTime);
+      if (lyricsOn && liveKey) {
+        liveLoading = false;
+        startLiveAtPlayhead(audioEl.currentTime);
+      }
     }
     fadedPlayback.play().catch((err) => console.log('Auto-play prevented:', err));
   }}
