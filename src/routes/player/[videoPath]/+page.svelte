@@ -1570,8 +1570,13 @@
   }
 
   // Open menus, the style panel and scrubbing keep the controls up while they last.
+  // Not menus in PiP: its controls hide them, so an open one there would keep the
+  // controls up for good.
   $effect(() => {
-    controls.hold("menu", showVolumeMenu || showSubtitleMenu || showAudioMenu);
+    controls.hold(
+      "menu",
+      viewMode !== "pip" && (showVolumeMenu || showSubtitleMenu || showAudioMenu),
+    );
   });
   $effect(() => {
     controls.hold("panel", showSubtitleStylePanel);

@@ -67,15 +67,24 @@ pub(crate) fn log(event: &str, fields: Value) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let mut record = json!({ "ts": ts, "event": event });
-    if let (Some(record), Value::Object(fields)) = (record.as_object_mut(), fields) {
-        record.extend(fields);
-    }
+    let record = build_record(ts, event, fields);
     // Also shown, readably, in the terminal running `pnpm tauri dev`.
     eprintln!("{}", terminal_line(event, &record));
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(file, "{}", record);
     }
+}
+
+// The record written for one event. Fields never replace "ts" or "event", so a caller
+// cannot change what happened or when.
+fn build_record(ts: u64, event: &str, fields: Value) -> Value {
+    let mut record = json!({ "ts": ts, "event": event });
+    if let (Some(record), Value::Object(fields)) = (record.as_object_mut(), fields) {
+        for (key, value) in fields {
+            record.entry(key).or_insert(value);
+        }
+    }
+    record
 }
 
 // One readable line (or two) for the terminal; the log file keeps the full record.
@@ -267,8 +276,20 @@ pub(crate) fn file_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clock, terminal_line};
+    use super::{build_record, clock, terminal_line};
     use serde_json::json;
+
+    #[test]
+    fn fields_cannot_replace_event_or_time() {
+        let record = build_record(
+            5,
+            "controls_show",
+            json!({ "event": "session_start", "ts": 0, "reason": "pointer" }),
+        );
+        assert_eq!(record["event"], "controls_show");
+        assert_eq!(record["ts"], 5);
+        assert_eq!(record["reason"], "pointer");
+    }
 
     #[test]
     fn formats_clock() {
