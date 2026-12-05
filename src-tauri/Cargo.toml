@@ -1,6 +1,6 @@
 [package]
 name = "glucose"
-version = "4.1.0"
+version = "4.1.1"
 description = "A modern video and audio player with on-device live subtitles and translation"
 edition = "2021"
 
@@ -17,11 +17,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2.10.3", features = ["protocol-asset"] }
-tauri-plugin-opener = "2.5.3"
+tauri = { version = "2.13.0", features = ["protocol-asset"] }
+tauri-plugin-opener = "2.7.3"
 tauri-plugin-dialog = "2.6.0"
-tauri-plugin-fs = "2.4.5"
-tauri-plugin-process = "2.3.1"
+tauri-plugin-fs = "2.8.0"
+tauri-plugin-process = "2.4.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 dirs = "5.0.1"
@@ -40,8 +40,8 @@ anyhow = "1.0"
 fs4 = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-tauri-plugin-updater = "2.10.0"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_System_Registry", "Win32_System_SystemInformation"] }
+tauri-plugin-updater = "2.14.1"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_System_Registry", "Win32_System_SystemInformation"] }
 
 [patch.crates-io]
 ct2rs = { path = "vendor/ct2rs" }

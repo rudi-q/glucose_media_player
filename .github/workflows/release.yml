@@ -24,10 +24,10 @@ jobs:
     
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 10.33.2
 
@@ -44,6 +44,9 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
+          # whisper-rs-sys does not rebuild when the GGML_* settings below change, so the
+          # release keeps its own cache and never reuses whisper.cpp objects built elsewhere.
+          key: ggml-avx2
 
       - name: Install pnpm dependencies
         run: pnpm install --frozen-lockfile
@@ -66,6 +69,16 @@ jobs:
       - name: Build and Release
         uses: tauri-apps/tauri-action@v1
         env:
+          # Build whisper.cpp (ggml) for a fixed CPU level instead of the runner's own CPU.
+          # By default ggml optimises for the machine it is built on, so a runner with
+          # AVX-512 produced a binary that crashes on CPUs without it (illegal instruction).
+          # whisper-rs-sys passes GGML_* variables to CMake; with MSVC, AVX2 also enables FMA and F16C.
+          GGML_NATIVE: 'OFF'
+          GGML_AVX: 'ON'
+          GGML_AVX2: 'ON'
+          GGML_FMA: 'ON'
+          GGML_F16C: 'ON'
+          GGML_AVX512: 'OFF'
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

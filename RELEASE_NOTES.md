@@ -1,6 +1,9 @@
-Glucose 4.1 shows two subtitles at once: live subtitles with a subtitle file, two languages together, or a translation with its original.
+Glucose 4.1.1 fixes live subtitles closing Glucose on many PCs. Glucose 4.1 shows two subtitles at once: live subtitles with a subtitle file, two languages together, or a translation with its original.
 
-## What's new
+## Fixed in 4.1.1
+- Starting live subtitles, generating subtitles for a whole video, or checking your PC in Settings → Features could close Glucose straight away. 4.1.0 was built for processors with AVX-512, which many PCs do not have, including most recent Intel laptops. Glucose is now built for AVX2, as 4.0 was.
+
+## What's new in 4.1
 
 ### Two subtitles at once
 - The subtitles menu has a Big line and a Small line. Either one can show live subtitles, the live original, a track embedded in the video, or a subtitle file.
