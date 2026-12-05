@@ -1,4 +1,15 @@
-Glucose 4.1.1 fixes live subtitles closing Glucose on many PCs. Glucose 4.1 shows two subtitles at once: live subtitles with a subtitle file, two languages together, or a translation with its original.
+Glucose 4.1.2 makes the playback controls appear reliably and shows how far along live subtitles are. It includes the 4.1.1 fix for live subtitles closing Glucose on many PCs.
+
+## Fixed in 4.1.2
+- The playback controls sometimes did not appear when the mouse moved over them, most often while a video was playing. They now always show while the mouse is over them.
+- While live translation runs and a line shows the original, its placeholder named the translation language ("Generating French subtitles..."). It now names the language of that line.
+
+## New in 4.1.2
+- While live subtitles are being made, the placeholder shows how far along they are, for example "Generating French subtitles 46%". It is an estimate from how long the last parts took, so it slows down near the end rather than promising when it will be done.
+
+## Changed
+- A menu opened from the playback controls (volume, subtitles) keeps the controls showing until it closes, instead of the controls fading around it.
+- Glucose is built on Tauri 2.13.
 
 ## Fixed in 4.1.1
 - Starting live subtitles, generating subtitles for a whole video, or checking your PC in Settings → Features could close Glucose straight away. 4.1.0 was built for processors with AVX-512, which many PCs do not have, including most recent Intel laptops. Glucose is now built for AVX2, as 4.0 was.

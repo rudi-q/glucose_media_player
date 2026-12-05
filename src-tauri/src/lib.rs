@@ -2488,6 +2488,7 @@ pub fn run() {
         })
         .invoke_handler(live_log::with_command_log(tauri::generate_handler![
             subtitle_match::find_nearby_subtitles,
+            live_log::log_ui_event,
             face_detect::detect_faces,
             face_detect::preload_face_detection,
             open_file_dialog,

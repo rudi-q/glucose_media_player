@@ -1,12 +1,13 @@
 {
   "name": "glucose",
-  "version": "4.1.1",
+  "version": "4.1.2",
   "description": "A modern video and audio player with on-device live subtitles and translation",
   "type": "module",
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
+    "test": "vitest run",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "check:tauri-versions": "node scripts/check-tauri-versions.mjs",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
@@ -34,6 +35,7 @@
     "svelte": "^5.59.2",
     "svelte-check": "^4.7.9",
     "typescript": "~5.9.3",
-    "vite": "^7.1.9"
+    "vite": "^7.1.9",
+    "vitest": "^5.1.2"
   }
 }
