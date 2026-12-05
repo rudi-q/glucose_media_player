@@ -74,6 +74,13 @@
     type LiveSubtitleChunk,
     type LiveSubtitleStatus,
   } from "$lib/subtitle/liveSubtitles";
+  import {
+    chunkCovers,
+    chunkPercent,
+    withPercent,
+    type LiveChunkWork,
+    type LiveSubtitleChunkStart,
+  } from "$lib/subtitle/liveProgress";
   import SubtitleStylePanel from "$lib/subtitle/SubtitleStylePanel.svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import {
@@ -361,6 +368,26 @@
   let liveNotice = $state("");
   // The notice the viewer dismissed, for the current live subtitles key.
   let liveNoticeDismissed = "";
+  // The chunk the worker is making subtitles for, from its last chunk-start event; null
+  // between chunks, and for the rest of a chunk that had to wait for a model to load,
+  // since its time estimate no longer holds.
+  let liveChunkWork = $state.raw<LiveChunkWork | null>(null);
+  // performance.now(), ticked while the placeholder shows a percent.
+  let liveClock = $state(0);
+  // The chunk the placeholder waits on, while the worker is making it; the percent is
+  // only shown then. Not while the worker is on an earlier chunk, since its progress says
+  // little about when the waited-for moment will be ready.
+  let liveWaitChunk = $derived.by(() => {
+    if (!liveActive || liveError || liveState !== "running" || !liveChunkWork) return null;
+    if (liveReadyAt(currentTime)) return null;
+    return chunkCovers(liveChunkWork, liveWaitingSource()) ? liveChunkWork : null;
+  });
+  $effect(() => {
+    if (!liveWaitChunk || liveWaitChunk.expectedMs === null) return;
+    liveClock = performance.now();
+    const timer = setInterval(() => (liveClock = performance.now()), 250);
+    return () => clearInterval(timer);
+  });
   let livePlaceholder = $derived.by(() => {
     if (!liveActive) return null;
     if (liveError) return `Live subtitles: ${liveError}`;
@@ -373,9 +400,12 @@
         ? LIVE_TRANSLATE_NAMES[liveKey.translateTo as LiveTranslate]
         : null;
     const what = name ? `${name} subtitles` : "subtitles";
-    if (liveWaiting) return `Waiting for ${what}...`;
+    // Translation is part of the chunk's time, so the percent runs until the subtitles
+    // the line shows are ready, whichever track it is.
+    const percent = liveWaitChunk ? chunkPercent(liveWaitChunk, liveClock) : null;
+    if (liveWaiting) return withPercent(`Waiting for ${what}`, percent);
     if (liveState === "loading") return liveLoadingMessage || "Loading speech model...";
-    return `Generating ${what}...`;
+    return withPercent(`Generating ${what}`, percent);
   });
 
   // The line the live placeholder goes on: the first visible live line that is not
@@ -390,6 +420,13 @@
   function waitingLiveId(): string | undefined {
     const ids = shownLiveIds();
     return ids.find((id) => !liveLineReadyAt(id, currentTime)) ?? ids[0];
+  }
+
+  // The moment of speech the placeholder waits on: the playhead, moved by the waiting
+  // line's timing (see liveLineReadyAt).
+  function liveWaitingSource(): number {
+    const id = waitingLiveId();
+    return currentTime - (id ? (subtitleOffsets[id] ?? 0) : 0);
   }
 
   // ---- Subtitle tracks and the two lines ----
@@ -1007,11 +1044,24 @@
         listen<LiveSubtitleChunk>("live-subtitle-chunk", (event) =>
           handleLiveChunk(event.payload),
         ),
+        listen<LiveSubtitleChunkStart>("live-subtitle-chunk-start", (event) => {
+          const chunk = event.payload;
+          if (!liveActive || chunk.session_id !== liveSession) return;
+          liveChunkWork = {
+            start: chunk.start,
+            end: chunk.end,
+            expectedMs: chunk.expected_ms,
+            startedAt: performance.now(),
+          };
+        }),
         listen<LiveSubtitleStatus>("live-subtitle-status", (event) => {
           const status = event.payload;
           if (!liveActive || status.session_id !== liveSession) return;
           liveState = status.state;
           if (status.state === "loading") liveLoadingMessage = status.message;
+          // A model loading mid-chunk (or the worker stopping) leaves the chunk's time
+          // estimate meaningless.
+          if (status.state !== "running") liveChunkWork = null;
           // Each restart (a seek) reports it again; once dismissed it stays away.
           if (status.state === "running" && status.message && status.message !== liveNoticeDismissed) {
             liveNotice = status.message;
@@ -2318,6 +2368,7 @@
     if (!key) return;
     liveWorkerPos = time;
     liveSessionStart = time;
+    liveChunkWork = null;
     liveError = null;
     // A worker that reached the end reported "done"; until the new session reports its own
     // state, that would hide the "Generating" hint and stop "pause until ready" waiting.
@@ -2418,6 +2469,7 @@
     liveWaitOverride = false;
     liveWorkerPos = 0;
     liveSessionStart = 0;
+    liveChunkWork = null;
     liveCues = [];
     liveOriginalCues = [];
     liveRanges = [];
@@ -2516,12 +2568,14 @@
     liveWaitOverride = false;
     liveWorkerPos = 0;
     liveSessionStart = 0;
+    liveChunkWork = null;
     liveStartWhenReady = false;
     invoke("stop_live_subtitles", { unload, request: newLiveRequest() }).catch(() => {});
   }
 
   function handleLiveChunk(chunk: LiveSubtitleChunk) {
     if (!liveActive || chunk.session_id !== liveSession) return;
+    liveChunkWork = null;
     liveCues = mergeCues(liveCues, chunk.cues, chunk.covered_start, chunk.covered_end);
     liveOriginalCues = mergeCues(
       liveOriginalCues,

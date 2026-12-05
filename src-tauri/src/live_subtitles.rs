@@ -162,6 +162,43 @@ struct LiveChunk {
     original_cues: Vec<LiveCue>,
 }
 
+// Sent when the worker starts making subtitles for a chunk, so the player can say how far
+// along the chunk it is waiting on is. Whisper's own progress callback only reports
+// between its 30 s windows, so for a chunk of at most WINDOW_SECS it goes from 0 straight
+// to 100; the player estimates the progress from the time taken instead.
+#[derive(Clone, Serialize)]
+struct LiveChunkStart {
+    session_id: u64,
+    // The audio being transcribed, in seconds. A cue cut off at the end is moved to the
+    // next chunk, so the chunk can end up covering a little less.
+    start: f64,
+    end: f64,
+    // How long the chunk is expected to take, transcription and translation together,
+    // from how long the last ones took with the same model and translation target; None
+    // until one has been timed.
+    expected_ms: Option<u64>,
+}
+
+// How long a chunk took with a model and translation target, for LiveChunkStart. Per
+// chunk rather than per second of audio, since Whisper pads every chunk to 30 s. Kept
+// across sessions, since a seek starts a new session and that is when the viewer waits.
+struct ChunkPace {
+    model_path: String,
+    translate_to: Option<String>,
+    ms: f64,
+}
+
+static CHUNK_PACE: Mutex<Option<ChunkPace>> = Mutex::new(None);
+
+// Averages a chunk's time with the previous estimate, so one unusually slow or fast chunk
+// does not swing it too far.
+fn blend_pace(previous: Option<f64>, measured_ms: f64) -> f64 {
+    match previous {
+        Some(previous) => (previous + measured_ms) / 2.0,
+        None => measured_ms,
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct LiveStatus {
     session_id: u64,
@@ -374,6 +411,28 @@ impl Drop for Job {
 impl Job {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    // The CHUNK_PACE entry for this session's model and translation target, if timed.
+    fn chunk_pace(&self, pace: &Option<ChunkPace>) -> Option<f64> {
+        pace.as_ref()
+            .filter(|p| p.model_path == self.model_path && p.translate_to == self.translate_to)
+            .map(|p| p.ms)
+    }
+
+    fn expected_chunk_ms(&self) -> Option<u64> {
+        let pace = CHUNK_PACE.lock().unwrap_or_else(|e| e.into_inner());
+        self.chunk_pace(&pace).map(|ms| ms.round() as u64)
+    }
+
+    fn record_chunk_ms(&self, ms: u64) {
+        let mut pace = CHUNK_PACE.lock().unwrap_or_else(|e| e.into_inner());
+        let ms = blend_pace(self.chunk_pace(&pace), ms as f64);
+        *pace = Some(ChunkPace {
+            model_path: self.model_path.clone(),
+            translate_to: self.translate_to.clone(),
+            ms,
+        });
     }
 
     // None when the session was cancelled while it waited for another load to finish.
@@ -636,6 +695,15 @@ impl Job {
                 return Ok(());
             }
 
+            let _ = self.app.emit(
+                "live-subtitle-chunk-start",
+                LiveChunkStart {
+                    session_id: self.session_id,
+                    start: buffer_start,
+                    end: buffer_start + cut as f64 / SAMPLE_RATE as f64,
+                    expected_ms: self.expected_chunk_ms(),
+                },
+            );
             let (cues, original_cues, resume, stats) =
                 self.transcribe(&mut whisper, &buffer[..cut], buffer_start, threads, is_last)?;
             if self.cancelled() {
@@ -652,6 +720,7 @@ impl Job {
             let audio_secs = chunk_end - buffer_start;
             let playhead = f64::from_bits(PLAYHEAD.load(Ordering::Relaxed));
             let work_ms = stats.whisper_ms + stats.translate_ms.unwrap_or(0);
+            self.record_chunk_ms(work_ms);
             live_log::log(
                 "chunk",
                 serde_json::json!({
@@ -943,4 +1012,20 @@ fn quietest_cut(window: &[f32]) -> usize {
         pos += ENERGY_FRAME;
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_timed_chunk_sets_the_pace() {
+        assert_eq!(blend_pace(None, 1200.0), 1200.0);
+    }
+
+    #[test]
+    fn later_chunks_average_with_the_pace() {
+        assert_eq!(blend_pace(Some(1000.0), 3000.0), 2000.0);
+        assert_eq!(blend_pace(Some(2000.0), 2000.0), 2000.0);
+    }
 }
