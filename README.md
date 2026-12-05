@@ -50,6 +50,7 @@ _A powerfully modern, thoughtfully designed media playback experience._
 ### 🔊 Pro Audio & Visuals
 
 - **Dynamic Audio Visualizer**: A beautifully crafted, real-time visualizer for your music files.
+- **Live Lyrics**: Press C (or the mic button) while a song plays and its lyrics appear lyric-video style, word by word over the visualizer. Transcribed on your PC with the same engine as live subtitles, and saved for the next listen.
 - **Dual Audio Support**: Seamlessly switch between embedded audio tracks with real-time remuxing.
 - **200% Volume Booster**: Web Audio API-powered boost for quiet files.
 

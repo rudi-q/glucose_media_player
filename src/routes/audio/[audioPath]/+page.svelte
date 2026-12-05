@@ -4,12 +4,13 @@
   import { goto } from '$app/navigation';
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { invoke } from '@tauri-apps/api/core';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { appSettings } from '$lib/stores/appStore';
   import { watchProgressStore } from '$lib/stores/watchProgressStore';
   import { createFadedMediaPlayback } from '$lib/utils/fadedMediaPlayback';
   import { getFadeDurationMs } from '$lib/utils/playerPreferences';
   import { formatDuration } from '$lib/utils/time';
-  import { X, Minus, Maximize, Minimize, Minimize2, Play, Pause, Volume1, Volume2, VolumeX, Home } from 'lucide-svelte';
+  import { X, Minus, Maximize, Minimize, Minimize2, Play, Pause, Volume1, Volume2, VolumeX, Home, MicVocal } from 'lucide-svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { setWindowTitle } from '$lib/utils/windowTitle';
   import {
@@ -24,6 +25,29 @@
     savePipWindowLayout,
   } from '$lib/utils/pipWindow';
   import PipWindowFrame from '$lib/components/PipWindowFrame.svelte';
+  import LyricsOverlay from '$lib/subtitle/LyricsOverlay.svelte';
+  import type { VttCue } from '$lib/subtitle/vttParser';
+  import {
+    addRange,
+    findRange,
+    mergeCues,
+    nextLiveRequest,
+    skipLiveRequestsTo,
+    supersededBy,
+    type CoveredRange,
+    type LiveCacheData,
+    type LiveCacheKey,
+    type LiveSessionInfo,
+    type LiveSubtitleChunk,
+    type LiveSubtitleStatus,
+  } from '$lib/subtitle/liveSubtitles';
+  import {
+    getLiveDualSubtitles,
+    getLiveTranslate,
+    LIVE_DUAL_SUBTITLES_KEY,
+    LIVE_TRANSLATE_KEY,
+  } from '$lib/utils/playerPreferences';
+  import { writeStorage } from '$lib/utils/storage';
 
   let { data } = $props();
   const audioPath: string = $derived(data.audioPath);
@@ -52,6 +76,8 @@
   let bassEnergy = 0;
   let midEnergy = 0;
   let trebleEnergy = 0;
+  // Slow average of the bass, so a kick shows as the bass rising above it.
+  let bassFloor = 0;
   let globalRotation = 0;
   let pumpScale = 1;
   let hueOffset = 210;
@@ -87,6 +113,290 @@
   let controlsEl: HTMLElement;
   let volumeMenuAutoTimer: ReturnType<typeof setTimeout>;
   let previousAudioPath = '';
+
+  // ── Live lyrics ─────────────────────────────────────────────────────────────
+  // The video player's live subtitles, shown lyric-video style (LyricsOverlay). The
+  // same backend worker transcribes ahead of the playhead and the same cache keeps what
+  // it wrote, so a song plays back with its lyrics at once the second time.
+
+  // Whether the viewer wants lyrics; remembered, so the next song starts with them.
+  const LYRICS_KEY = 'glucose_audio_lyrics';
+  let lyricsOn = $state(false);
+  let lyricsLayer = $state<HTMLElement | null>(null);
+  let liveCues = $state<VttCue[]>([]);
+  let liveOriginalCues = $state<VttCue[]>([]);
+  let liveRanges = $state<CoveredRange[]>([]);
+  let liveState = $state<LiveSubtitleStatus['state'] | null>(null);
+  let liveError = $state<string | null>(null);
+  let liveLoadingMessage = $state('');
+  // A short message that fades on its own, such as "no speech model installed".
+  let lyricsNotice = $state<string | null>(null);
+  let lyricsNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+  let liveKey = $state.raw<LiveCacheKey | null>(null);
+  let liveModel = '';
+  let livePreferredModel = '';
+  let liveSession = 0;
+  let latestLiveRequest = 0;
+  let liveWorkerPos = 0;
+  let liveSessionStart = $state(0);
+  let liveStartWhenReady = false;
+  let livePlayheadSentAt = 0;
+  let liveDirty = false;
+  let liveSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  // Whether this player ever started a session, so closing it releases the model.
+  let liveUsed = false;
+
+  function newLiveRequest(): number {
+    latestLiveRequest = nextLiveRequest();
+    return latestLiveRequest;
+  }
+
+  // Whether the lyrics for `time` are transcribed. A moment before the worker's start is
+  // never transcribed, and the last second may have no audio, so both count as ready.
+  function lyricsReadyAt(time: number): boolean {
+    if (time < liveSessionStart) return true;
+    return !!findRange(liveRanges, time) || (duration > 0 && duration - time < 1);
+  }
+
+  let lyricsStatus = $derived.by((): string | null => {
+    if (!lyricsOn) return null;
+    if (liveError) return liveError;
+    if (liveState === 'done' || lyricsReadyAt(currentTime)) return null;
+    if (liveState === 'loading') return liveLoadingMessage || 'Loading speech model…';
+    return 'Listening for lyrics…';
+  });
+
+  function flashLyricsNotice(message: string) {
+    lyricsNotice = message;
+    clearTimeout(lyricsNoticeTimer);
+    lyricsNoticeTimer = setTimeout(() => { lyricsNotice = null; }, 4000);
+  }
+
+  async function liveModelInstalled(): Promise<boolean> {
+    try {
+      const model = await invoke<string | null>('live_subtitle_model');
+      livePreferredModel = model ?? '';
+      return model !== null;
+    } catch (err) {
+      console.log('Live model check failed:', err);
+      return false;
+    }
+  }
+
+  async function toggleLyrics() {
+    if (lyricsOn) {
+      disableLyrics();
+      writeStorage(LYRICS_KEY, 'false');
+      return;
+    }
+    if (!(await liveModelInstalled())) {
+      flashLyricsNotice('Live lyrics need a speech model. Download one in Settings.');
+      return;
+    }
+    writeStorage(LYRICS_KEY, 'true');
+    enableLyrics();
+  }
+
+  function enableLyrics() {
+    lyricsNotice = null;
+    lyricsOn = true;
+    liveState = 'loading';
+    liveLoadingMessage = '';
+    liveError = null;
+    loadLiveSession(
+      {
+        videoPath: audioPath,
+        audioStreamIndex: null,
+        language: $appSettings.subtitleLanguage,
+        translateTo: getLiveTranslate(readStorage(LIVE_TRANSLATE_KEY)),
+      },
+      audioEl?.currentTime ?? 0,
+    );
+  }
+
+  // `unload` is false when another song is opening, so the model stays loaded for it.
+  function disableLyrics(unload = true) {
+    if (!lyricsOn) return;
+    flushLiveCache();
+    lyricsOn = false;
+    liveKey = null;
+    liveSession = 0;
+    liveCues = [];
+    liveOriginalCues = [];
+    liveRanges = [];
+    liveState = null;
+    liveError = null;
+    liveWorkerPos = 0;
+    liveSessionStart = 0;
+    liveStartWhenReady = false;
+    invoke('stop_live_subtitles', { unload, request: newLiveRequest() }).catch(() => {});
+  }
+
+  // Switches the lyrics to `key`: restores its cache (if any), then transcribes whatever
+  // is still missing from `time` onward.
+  async function loadLiveSession(key: LiveCacheKey, time: number) {
+    liveSession = 0;
+    invoke('stop_live_subtitles', { unload: false, request: newLiveRequest() }).catch(() => {});
+    liveKey = key;
+    liveWorkerPos = 0;
+    liveSessionStart = 0;
+    liveCues = [];
+    liveOriginalCues = [];
+    liveRanges = [];
+    liveModel = '';
+    liveDirty = false;
+    try {
+      const cached = await invoke<LiveCacheData | null>('load_live_cache', { ...key });
+      if (!lyricsOn || liveKey !== key) return;
+      if (cached) {
+        liveCues = cached.cues;
+        liveOriginalCues = cached.original_cues;
+        liveRanges = cached.ranges;
+        liveModel = cached.model;
+      }
+    } catch (err) {
+      console.warn('Failed to load live lyrics cache:', err);
+    }
+    if (!lyricsOn || liveKey !== key) return;
+    // Before the metadata is in, the position is 0 and about to jump to the saved one:
+    // the worker starts once it is set (see onloadedmetadata).
+    if (!audioEl || audioEl.readyState === 0) {
+      liveStartWhenReady = true;
+      return;
+    }
+    startLiveAtPlayhead(audioEl.currentTime ?? time);
+  }
+
+  function startLiveAtPlayhead(now: number) {
+    const target = findRange(liveRanges, now)?.[1] ?? now;
+    if (duration > 0 && target >= duration - 0.5) {
+      // Everything from here to the end is already transcribed.
+      liveWorkerPos = target;
+      liveState = 'done';
+      return;
+    }
+    startLiveAt(target);
+  }
+
+  async function startLiveAt(time: number, retried = false) {
+    const key = liveKey;
+    if (!key) return;
+    liveWorkerPos = time;
+    liveSessionStart = time;
+    liveError = null;
+    if (liveState === 'done') liveState = 'running';
+    const request = newLiveRequest();
+    liveSession = request;
+    liveUsed = true;
+    try {
+      const info = await invoke<LiveSessionInfo>('start_live_subtitles', {
+        ...key,
+        request,
+        startSecs: time,
+      });
+      if (!lyricsOn || liveKey !== key || liveSession !== info.session_id) return;
+      liveModel = info.model;
+      invoke('update_live_subtitles_playhead', { time: audioEl?.currentTime ?? time }).catch(() => {});
+    } catch (err) {
+      if (request !== latestLiveRequest || !lyricsOn || liveKey !== key) return;
+      const highest = supersededBy(err);
+      if (highest !== null) {
+        if (!retried) {
+          skipLiveRequestsTo(highest);
+          startLiveAt(time, true);
+        }
+        return;
+      }
+      // Without the translation model, lyrics fall back to the language that is sung.
+      if (key.translateTo) {
+        loadLiveSession({ ...key, translateTo: null }, time);
+        return;
+      }
+      liveError = String(err);
+      liveState = 'error';
+    }
+  }
+
+  function handleLiveChunk(chunk: LiveSubtitleChunk) {
+    if (!lyricsOn || chunk.session_id !== liveSession) return;
+    liveCues = mergeCues(liveCues, chunk.cues, chunk.covered_start, chunk.covered_end);
+    liveOriginalCues = mergeCues(liveOriginalCues, chunk.original_cues, chunk.covered_start, chunk.covered_end);
+    liveRanges = addRange(liveRanges, chunk.covered_start, chunk.covered_end);
+    liveWorkerPos = chunk.covered_end;
+    scheduleLiveSave();
+
+    // The worker ran into a range transcribed earlier: skip past it.
+    const range = findRange(liveRanges, chunk.covered_start);
+    if (range && range[1] > chunk.covered_end + 0.5) {
+      if (duration > 0 && range[1] >= duration - 0.5) {
+        invoke('stop_live_subtitles', { unload: false, request: newLiveRequest() }).catch(() => {});
+        liveState = 'done';
+      } else {
+        startLiveAt(range[1]);
+      }
+    }
+  }
+
+  function handleLiveStatus(status: LiveSubtitleStatus) {
+    if (!lyricsOn || status.session_id !== liveSession) return;
+    liveState = status.state;
+    if (status.state === 'loading') liveLoadingMessage = status.message;
+    if (status.state === 'error') liveError = status.message;
+  }
+
+  // After any seek: the worker moves to wherever lyrics are missing from the new spot.
+  function handleLiveSeek() {
+    if (!lyricsOn || !audioEl) return;
+    const time = audioEl.currentTime;
+    livePlayheadSentAt = Date.now();
+    invoke('update_live_subtitles_playhead', { time }).catch(() => {});
+    if (liveSession === 0) return;
+    const target = findRange(liveRanges, time)?.[1] ?? time;
+    if (duration > 0 && target >= duration - 0.5) return;
+    if (Math.abs(target - liveWorkerPos) > 0.5) startLiveAt(target);
+  }
+
+  function sendLivePlayhead() {
+    if (!lyricsOn || Date.now() - livePlayheadSentAt < 1000) return;
+    livePlayheadSentAt = Date.now();
+    invoke('update_live_subtitles_playhead', { time: audioEl?.currentTime ?? currentTime }).catch(() => {});
+  }
+
+  // New lyrics are saved a minute later, or sooner when lyrics are turned off or the song
+  // changes; a crash loses at most that minute.
+  function scheduleLiveSave() {
+    liveDirty = true;
+    if (liveSaveTimer !== null) return;
+    liveSaveTimer = setTimeout(() => {
+      liveSaveTimer = null;
+      flushLiveCache();
+    }, 60_000);
+  }
+
+  function flushLiveCache() {
+    if (liveSaveTimer !== null) {
+      clearTimeout(liveSaveTimer);
+      liveSaveTimer = null;
+    }
+    const model = liveModel || livePreferredModel;
+    if (!liveKey || !liveDirty || !model) return;
+    liveDirty = false;
+    invoke('save_live_cache', {
+      ...liveKey,
+      model,
+      ranges: $state.snapshot(liveRanges),
+      cues: $state.snapshot(liveCues),
+      originalCues: $state.snapshot(liveOriginalCues),
+    }).catch((err) => console.warn('Failed to save live lyrics cache:', err));
+  }
+
+  // The untranslated lines go under the translated ones only with "Show original
+  // subtitles too" on, as in the video player.
+  let lyricsOriginals = $derived(
+    liveKey?.translateTo && getLiveDualSubtitles(readStorage(LIVE_DUAL_SUBTITLES_KEY))
+      ? liveOriginalCues
+      : [],
+  );
 
   function getAudioOutputVolume() {
     if (gainNode) return gainNode.gain.value;
@@ -224,6 +534,14 @@
     bassEnergy += (currentBass - bassEnergy) * 0.2;
     midEnergy += (currentMid - midEnergy) * 0.2;
     trebleEnergy += (currentTreble - trebleEnergy) * 0.2;
+    bassFloor += (currentBass - bassFloor) * 0.03;
+
+    // The lyrics pulse on the kick and glow in the visualizer's colour.
+    if (lyricsLayer) {
+      const beat = Math.min(1, Math.max(0, (bassEnergy - bassFloor) * 4));
+      lyricsLayer.style.setProperty('--beat', beat.toFixed(3));
+      lyricsLayer.style.setProperty('--hue', (hueOffset % 360).toFixed(1));
+    }
 
     // ── CLEAR & AMBIENT GLOW ──
     ctx.fillStyle = '#05070a';
@@ -501,6 +819,10 @@
         toggleMute();
         flashVolumeMenu();
         break;
+      case 'c':
+        e.preventDefault();
+        toggleLyrics();
+        break;
     }
   }
 
@@ -675,6 +997,19 @@
           duration: outgoingDuration
         }).catch(console.error);
       }
+      // Lyrics stay on for the next song; the model stays loaded for it.
+      if (lyricsOn && outgoingPath && outgoingPath !== path) {
+        flushLiveCache();
+        loadLiveSession(
+          {
+            videoPath: path,
+            audioStreamIndex: null,
+            language: $appSettings.subtitleLanguage,
+            translateTo: getLiveTranslate(readStorage(LIVE_TRANSLATE_KEY)),
+          },
+          0,
+        );
+      }
       previousAudioPath = path;
     });
 
@@ -723,6 +1058,25 @@
 
     if (!analyser) {
       startVisualizer();
+    }
+
+    // Live lyrics events from the backend worker (src-tauri/src/live_subtitles.rs).
+    let lyricsDisposed = false;
+    const lyricsUnlisteners: UnlistenFn[] = [];
+    for (const registration of [
+      listen<LiveSubtitleChunk>('live-subtitle-chunk', (event) => handleLiveChunk(event.payload)),
+      listen<LiveSubtitleStatus>('live-subtitle-status', (event) => handleLiveStatus(event.payload)),
+    ]) {
+      registration
+        .then((fn) => { if (lyricsDisposed) fn(); else lyricsUnlisteners.push(fn); })
+        .catch((err) => console.error('Failed to listen for live lyrics:', err));
+    }
+
+    // Lyrics come back on if they were on for the last song and a model is still there.
+    if (readStorage(LYRICS_KEY) === 'true') {
+      liveModelInstalled().then((installed) => {
+        if (installed && !lyricsDisposed && !lyricsOn) enableLyrics();
+      });
     }
 
     progressSaveInterval = setInterval(() => {
@@ -781,6 +1135,17 @@
 
     return () => {
       listenersDisposed = true;
+      lyricsDisposed = true;
+      for (const fn of lyricsUnlisteners) fn();
+      clearTimeout(lyricsNoticeTimer);
+      if (lyricsOn) {
+        flushLiveCache();
+        lyricsOn = false;
+      }
+      // Release the speech model this player loaded.
+      if (liveUsed) {
+        invoke('stop_live_subtitles', { unload: true, request: newLiveRequest() }).catch(() => {});
+      }
       if (resizeTimer) clearTimeout(resizeTimer);
       if (focusTimer) clearTimeout(focusTimer);
       window.removeEventListener('resize', resizeCanvas);
@@ -836,6 +1201,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
         class="root"
+        class:lyrics-mode={lyricsOn}
         onmousemove={handleMouseMove}
         onmouseleave={() => { showCloseBtn = false; }}
         oncontextmenu={(e) => e.preventDefault()}
@@ -877,6 +1243,24 @@
     <div class="title-overlay">
       <p class="song-name">{displayName}</p>
     </div>
+
+    <!-- Live lyrics: the visualizer becomes the backdrop and the words take the stage -->
+    {#if lyricsOn}
+      <div class="lyrics-layer" bind:this={lyricsLayer}>
+        <div class="lyrics-scrim"></div>
+        <p class="lyrics-title">{displayName}</p>
+        <LyricsOverlay
+                cues={liveCues}
+                originalCues={lyricsOriginals}
+                getTime={() => audioEl?.currentTime ?? currentTime}
+                status={lyricsStatus}
+        />
+      </div>
+    {/if}
+
+    {#if lyricsNotice}
+      <p class="lyrics-toast" role="status">{lyricsNotice}</p>
+    {/if}
   </div>
 
   <!-- Controls zone -->
@@ -963,6 +1347,16 @@
               </div>
             {/if}
           </div>
+          <button
+                  class="control-button"
+                  class:active={lyricsOn}
+                  onclick={toggleLyrics}
+                  data-tooltip={lyricsOn ? 'Hide lyrics (C)' : 'Live lyrics (C)'}
+                  aria-label={lyricsOn ? 'Hide lyrics (C)' : 'Live lyrics (C)'}
+                  aria-pressed={lyricsOn}
+          >
+            <MicVocal size={20} />
+          </button>
           <button class="control-button" onclick={togglePipMode} data-tooltip="PiP (P)" aria-label="Picture in Picture (P)">
             <Minimize2 size={20} />
           </button>
@@ -982,7 +1376,8 @@
         crossorigin="anonymous"
         onplay={() => { audioCtx?.resume(); showControls(); }}
         onpause={() => { isPlaying = false; saveProgress(); }}
-        ontimeupdate={() => { if (!isScrubbing) currentTime = audioEl.currentTime; }}
+        ontimeupdate={() => { if (!isScrubbing) currentTime = audioEl.currentTime; sendLivePlayhead(); }}
+        onseeked={handleLiveSeek}
         onloadedmetadata={async () => {
     const myLoadId = ++currentLoadId;
     duration = audioEl.duration;
@@ -991,6 +1386,10 @@
     if (myLoadId !== currentLoadId) return;
     if (pendingRestoreTime !== null) {
       audioEl.currentTime = pendingRestoreTime;
+    }
+    if (liveStartWhenReady) {
+      liveStartWhenReady = false;
+      if (lyricsOn && liveKey) startLiveAtPlayhead(audioEl.currentTime);
     }
     fadedPlayback.play().catch((err) => console.log('Auto-play prevented:', err));
   }}
@@ -1060,6 +1459,94 @@
     justify-content: center;
     z-index: 10;
     pointer-events: none;
+  }
+
+  /* ── Lyrics mode: the visualizer steps back into a soft, dimmed backdrop ── */
+  canvas,
+  .title-overlay {
+    transition: opacity 0.9s ease, filter 0.9s ease, transform 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .root.lyrics-mode canvas {
+    opacity: 0.55;
+    filter: blur(3px) saturate(1.25);
+    transform: scale(1.12);
+  }
+
+  .root.lyrics-mode .title-overlay {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.9);
+  }
+
+  .lyrics-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    pointer-events: none;
+    animation: lyrics-in 0.9s ease both;
+  }
+
+  @keyframes lyrics-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  /* Darkens the middle so the words read over any colour the visualizer throws. */
+  .lyrics-scrim {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 70% 55% at 50% 50%, rgba(5, 7, 10, 0.55) 0%, rgba(5, 7, 10, 0) 75%),
+      linear-gradient(to bottom, rgba(5, 7, 10, 0.5) 0%, transparent 18%, transparent 78%, rgba(5, 7, 10, 0.6) 100%);
+  }
+
+  .lyrics-title {
+    position: absolute;
+    top: 1.6rem;
+    left: 2rem;
+    right: 9rem;
+    margin: 0;
+    font-size: 0.8rem;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.55);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-shadow: 0 0 18px hsla(var(--hue, 210), 90%, 60%, 0.45);
+  }
+
+  .lyrics-toast {
+    position: absolute;
+    left: 50%;
+    bottom: 7.5rem;
+    transform: translateX(-50%);
+    margin: 0;
+    padding: 0.6rem 1rem;
+    z-index: 11;
+    border-radius: 999px;
+    background: rgba(20, 24, 30, 0.85);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    font-size: 0.85rem;
+    color: rgba(255, 255, 255, 0.85);
+    white-space: nowrap;
+    pointer-events: none;
+    animation: lyrics-in 0.3s ease both;
+  }
+
+  .control-button.active {
+    opacity: 1;
+    color: hsl(205, 100%, 72%);
+    filter: drop-shadow(0 0 6px hsla(205, 100%, 65%, 0.6));
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .root.lyrics-mode canvas {
+      transform: none;
+    }
   }
 
   .song-name {
