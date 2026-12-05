@@ -1,9 +1,9 @@
 // "What's new" screen: shown once, in the library, the first time a new feature version
-// (major or minor, not a patch) opens on a machine that had an older Glucose. Fresh
-// installs see onboarding instead. Highlights are written per version here; the summary
-// line is the first line of RELEASE_NOTES.md, which is also the release's GitHub text.
-
-import releaseNotes from "../../../RELEASE_NOTES.md?raw";
+// (major or minor, not a patch) opens on a machine that had an older Glucose. It lists
+// every feature version since the one last seen there, newest first, so someone who
+// skipped a release still hears about it. Fresh installs see onboarding instead.
+// Each version's summary and highlights are written here, not read from
+// RELEASE_NOTES.md: those notes change with every patch release.
 
 export const LAST_SEEN_VERSION_KEY = "glucose_last_seen_version";
 
@@ -20,61 +20,87 @@ export interface WhatsNewHighlight {
   actionLabel?: string;
 }
 
-// Keyed by "major.minor". A feature version without an entry shows no screen.
-const HIGHLIGHTS: Record<string, WhatsNewHighlight[]> = {
-  "4.1": [
-    {
-      icon: "captions",
-      title: "Two subtitles at once",
-      text: "Show a second, smaller line under the first: live subtitles with a subtitle file, two languages, or a translation with its original. Pick both lines in the subtitles menu.",
-    },
-    {
-      icon: "mouse-pointer",
-      title: "Fix a line where you see it",
-      text: "Rest the mouse on a subtitle line to swap it, shift its timing or turn it off.",
-    },
-    {
-      icon: "languages",
-      title: "Subtitles named by language",
-      text: "Subtitle tracks and files show their language, read from the track or the file name.",
-    },
-    {
-      icon: "sparkles",
-      title: "Keep watching while subtitles generate",
-      text: "Generating subtitles for a whole video no longer covers the player. Progress and Cancel are in the subtitles menu.",
-    },
-  ],
-  "4.0": [
-    {
-      icon: "captions",
-      title: "Live subtitles",
-      text: "Subtitles appear as you watch, for videos that have none. Generated on your PC, nothing is uploaded.",
-      action: "live",
-      actionLabel: "Open settings",
-    },
-    {
-      icon: "languages",
-      title: "Live translation",
-      text: "Translate live subtitles between English and German, French, Spanish, Italian, Dutch, Russian or Turkish.",
-      action: "translation",
-      actionLabel: "Get a language",
-    },
-    {
-      icon: "scan-face",
-      title: "Smart subtitle position",
-      text: "Subtitles move out of the way of faces and on-screen text, then come back down.",
-      action: "smart",
-      actionLabel: "Turn on Smart",
-    },
-    {
-      icon: "activity",
-      title: "Features that fit your PC",
-      text: "Glucose checks your PC and tells you which of these will run well on it.",
-      action: "features",
-      actionLabel: "Check my PC",
-    },
-  ],
-};
+export interface WhatsNewRelease {
+  // "major.minor".
+  version: string;
+  // One sentence about the release.
+  summary: string;
+  highlights: WhatsNewHighlight[];
+}
+
+// Newest first. A feature version without an entry adds nothing to the screen.
+const RELEASES: WhatsNewRelease[] = [
+  {
+    version: "4.1",
+    summary:
+      "Glucose 4.1 shows two subtitles at once: live subtitles with a subtitle file, two languages together, or a translation with its original.",
+    highlights: [
+      {
+        icon: "captions",
+        title: "Two subtitles at once",
+        text: "Show a second, smaller line under the first: live subtitles with a subtitle file, two languages, or a translation with its original. Pick both lines in the subtitles menu.",
+      },
+      {
+        icon: "mouse-pointer",
+        title: "Fix a line where you see it",
+        text: "Rest the mouse on a subtitle line to swap it, shift its timing or turn it off.",
+      },
+      {
+        icon: "languages",
+        title: "Subtitles named by language",
+        text: "Subtitle tracks and files show their language, read from the track or the file name.",
+      },
+      {
+        icon: "sparkles",
+        title: "Keep watching while subtitles generate",
+        text: "Generating subtitles for a whole video no longer covers the player. Progress and Cancel are in the subtitles menu.",
+      },
+    ],
+  },
+  {
+    version: "4.0",
+    summary:
+      "Glucose 4 understands what is being said: live subtitles as you watch, translated on your own PC, placed where they don't cover faces or on-screen text.",
+    highlights: [
+      {
+        icon: "captions",
+        title: "Live subtitles",
+        text: "Subtitles appear as you watch, for videos that have none. Generated on your PC, nothing is uploaded.",
+        action: "live",
+        actionLabel: "Open settings",
+      },
+      {
+        icon: "languages",
+        title: "Live translation",
+        text: "Translate live subtitles between English and German, French, Spanish, Italian, Dutch, Russian or Turkish.",
+        action: "translation",
+        actionLabel: "Get a language",
+      },
+      {
+        icon: "scan-face",
+        title: "Smart subtitle position",
+        text: "Subtitles move out of the way of faces and on-screen text, then come back down.",
+        action: "smart",
+        actionLabel: "Turn on Smart",
+      },
+      {
+        icon: "activity",
+        title: "Features that fit your PC",
+        text: "Glucose checks your PC and tells you which of these will run well on it.",
+        action: "features",
+        actionLabel: "Check my PC",
+      },
+    ],
+  },
+];
+
+// When the last version seen on this machine is not known (an update from a Glucose that
+// did not record it), only this many of the newest feature versions are shown.
+const UNKNOWN_START_LIMIT = 2;
+
+// The format of the stored version: package.json's semver, e.g. "4.1.2" or "4.2.0-beta.1".
+// Checked whole, so "4.1.invalid" is not read as 4.1.
+const APP_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 // "4.0" from "4.0.2".
 function featureVersion(version: string): string {
@@ -90,27 +116,24 @@ function compareFeatureVersions(a: string, b: string): number {
   return aMajor - bMajor || aMinor - bMinor;
 }
 
-export function whatsNewHighlights(version: string): WhatsNewHighlight[] | null {
-  return HIGHLIGHTS[featureVersion(version)] ?? null;
+// The feature versions to show when `current` opens, newest first: those after the
+// version last seen on this machine, up to `current`. Empty when the screen should not
+// show. `existingUser` tells an update from an older Glucose (which never stored a
+// version) apart from a fresh install.
+export function whatsNewReleases(
+  current: string,
+  lastSeen: string | null,
+  existingUser: boolean,
+): WhatsNewRelease[] {
+  const upToCurrent = RELEASES.filter(
+    (r) => compareFeatureVersions(r.version, featureVersion(current)) <= 0,
+  );
+  if (lastSeen === null && !existingUser) return [];
+  // Not known, or a stored value not in the format the app writes: the newest few.
+  // Closing the screen stores the right version.
+  if (lastSeen === null || !APP_VERSION.test(lastSeen)) {
+    return upToCurrent.slice(0, UNKNOWN_START_LIMIT);
+  }
+  const last = featureVersion(lastSeen);
+  return upToCurrent.filter((r) => compareFeatureVersions(r.version, last) > 0);
 }
-
-// Whether to show the screen for `current`, given the version last seen on this machine.
-// `existingUser` tells an update from an older Glucose (which never stored a version)
-// apart from a fresh install.
-export function shouldShowWhatsNew(current: string, lastSeen: string | null, existingUser: boolean): boolean {
-  if (!whatsNewHighlights(current)) return false;
-  if (lastSeen === null) return existingUser;
-  const newer = compareFeatureVersions(featureVersion(current), featureVersion(lastSeen));
-  // A stored value that is not a version (NaN) counts as unknown: the screen shows once,
-  // and closing it stores the right version.
-  return Number.isNaN(newer) || newer > 0;
-}
-
-// The release notes' first line: a one-sentence summary of the release. A heading's "#"
-// marks are dropped, should the notes start with one.
-export const RELEASE_SUMMARY =
-  releaseNotes
-    .split(/\r?\n/)
-    .find((line) => line.trim().length > 0)
-    ?.trim()
-    .replace(/^#+\s*/, "") ?? "";
