@@ -1,6 +1,7 @@
 // Development-only performance log for live subtitles: one JSON object per line in
 // <local app data>/glucose/logs/live-subtitles.jsonl, for analysing test sessions.
 // It records timings, settings and counts only: no subtitle text and no full file paths.
+// It also takes window freezes, slow file reads and player-controls events.
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -34,6 +35,16 @@ fn current_command() -> Option<String> {
     CURRENT_COMMAND.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+// Lets the player page add its own events to this log: player controls showing and
+// hiding ("controls_*"), to look into controls that do not appear when they should.
+// Other event names are ignored, so the page cannot write arbitrary records.
+#[tauri::command]
+pub(crate) async fn log_ui_event(event: String, fields: Value) {
+    if event.starts_with("controls_") {
+        log(&event, fields);
+    }
+}
+
 // Once the log passes this size it is moved aside (one previous file is kept).
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -56,15 +67,24 @@ pub(crate) fn log(event: &str, fields: Value) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let mut record = json!({ "ts": ts, "event": event });
-    if let (Some(record), Value::Object(fields)) = (record.as_object_mut(), fields) {
-        record.extend(fields);
-    }
+    let record = build_record(ts, event, fields);
     // Also shown, readably, in the terminal running `pnpm tauri dev`.
     eprintln!("{}", terminal_line(event, &record));
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(file, "{}", record);
     }
+}
+
+// The record written for one event. Fields never replace "ts" or "event", so a caller
+// cannot change what happened or when.
+fn build_record(ts: u64, event: &str, fields: Value) -> Value {
+    let mut record = json!({ "ts": ts, "event": event });
+    if let (Some(record), Value::Object(fields)) = (record.as_object_mut(), fields) {
+        for (key, value) in fields {
+            record.entry(key).or_insert(value);
+        }
+    }
+    record
 }
 
 // One readable line (or two) for the terminal; the log file keeps the full record.
@@ -150,6 +170,23 @@ fn terminal_line(event: &str, r: &Value) -> String {
             text("file").unwrap_or("?"),
             secs("ms"),
         ),
+        "controls_show" | "controls_hide" | "controls_kept" => {
+            let holds = r
+                .get("holds")
+                .and_then(Value::as_array)
+                .map(|h| h.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .filter(|h| !h.is_empty())
+                .map(|h| format!(" | holding: {}", h))
+                .unwrap_or_default();
+            format!(
+                "[controls] {} ({}) | {} view, {}{}",
+                &event["controls_".len()..],
+                text("reason").unwrap_or("?"),
+                text("view").unwrap_or("?"),
+                if r.get("playing").and_then(Value::as_bool) == Some(true) { "playing" } else { "paused" },
+                holds,
+            )
+        }
         _ => format!("[glucose log] {}", r),
     }
 }
@@ -239,8 +276,20 @@ pub(crate) fn file_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clock, terminal_line};
+    use super::{build_record, clock, terminal_line};
     use serde_json::json;
+
+    #[test]
+    fn fields_cannot_replace_event_or_time() {
+        let record = build_record(
+            5,
+            "controls_show",
+            json!({ "event": "session_start", "ts": 0, "reason": "pointer" }),
+        );
+        assert_eq!(record["event"], "controls_show");
+        assert_eq!(record["ts"], 5);
+        assert_eq!(record["reason"], "pointer");
+    }
 
     #[test]
     fn formats_clock() {

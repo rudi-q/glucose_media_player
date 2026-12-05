@@ -165,6 +165,60 @@ struct LiveChunk {
     words: Vec<LiveCue>,
 }
 
+// Sent when the worker starts making subtitles for a chunk, so the player can say how far
+// along the chunk it is waiting on is. Whisper's own progress callback only reports
+// between its 30 s windows, so for a chunk of at most WINDOW_SECS it goes from 0 straight
+// to 100; the player estimates the progress from the time taken instead.
+#[derive(Clone, Serialize)]
+struct LiveChunkStart {
+    session_id: u64,
+    // The audio being transcribed, in seconds. A cue cut off at the end is moved to the
+    // next chunk, so the chunk can end up covering a little less.
+    start: f64,
+    end: f64,
+    // How long the chunk is expected to take, transcription and translation together:
+    // the median of the last chunks with the same model and translation target. None
+    // until one has been timed.
+    expected_ms: Option<u64>,
+}
+
+// How long the last chunks took with a model and translation target, for LiveChunkStart.
+// Per chunk rather than per second of audio, since Whisper pads every chunk to 30 s. Kept
+// across sessions, since a seek starts a new session and that is when the viewer waits.
+struct ChunkPace {
+    model_path: String,
+    translate_to: Option<String>,
+    // Oldest first, at most PACE_SAMPLES.
+    recent_ms: Vec<u64>,
+}
+
+static CHUNK_PACE: Mutex<Option<ChunkPace>> = Mutex::new(None);
+
+// How many chunk times the estimate is taken from. Chunk times vary a lot (from half to
+// twice the usual), so the median of several is used: one unusually fast or slow chunk
+// does not move it.
+const PACE_SAMPLES: usize = 7;
+
+// The middle value, or the mean of the two middle ones; None when empty.
+fn median_ms(times: &[u64]) -> Option<u64> {
+    let mut sorted = times.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    match sorted.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(sorted[mid]),
+        _ => Some((sorted[mid - 1] + sorted[mid]) / 2),
+    }
+}
+
+// Adds a chunk time, dropping the oldest beyond PACE_SAMPLES.
+fn push_recent(times: &mut Vec<u64>, ms: u64) {
+    times.push(ms);
+    if times.len() > PACE_SAMPLES {
+        times.remove(0);
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct LiveStatus {
     session_id: u64,
@@ -377,6 +431,31 @@ impl Drop for Job {
 impl Job {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    // Whether the CHUNK_PACE entry is for this session's model and translation target.
+    fn same_pace(&self, pace: &ChunkPace) -> bool {
+        pace.model_path == self.model_path && pace.translate_to == self.translate_to
+    }
+
+    fn expected_chunk_ms(&self) -> Option<u64> {
+        let pace = CHUNK_PACE.lock().unwrap_or_else(|e| e.into_inner());
+        pace.as_ref().filter(|p| self.same_pace(p)).and_then(|p| median_ms(&p.recent_ms))
+    }
+
+    // Another model or translation target starts the times afresh.
+    fn record_chunk_ms(&self, ms: u64) {
+        let mut pace = CHUNK_PACE.lock().unwrap_or_else(|e| e.into_inner());
+        match pace.as_mut().filter(|p| self.same_pace(p)) {
+            Some(p) => push_recent(&mut p.recent_ms, ms),
+            None => {
+                *pace = Some(ChunkPace {
+                    model_path: self.model_path.clone(),
+                    translate_to: self.translate_to.clone(),
+                    recent_ms: vec![ms],
+                })
+            }
+        }
     }
 
     // None when the session was cancelled while it waited for another load to finish.
@@ -645,6 +724,15 @@ impl Job {
                 return Ok(());
             }
 
+            let _ = self.app.emit(
+                "live-subtitle-chunk-start",
+                LiveChunkStart {
+                    session_id: self.session_id,
+                    start: buffer_start,
+                    end: buffer_start + cut as f64 / SAMPLE_RATE as f64,
+                    expected_ms: self.expected_chunk_ms(),
+                },
+            );
             let (cues, original_cues, words, resume, stats) =
                 self.transcribe(&mut whisper, &buffer[..cut], buffer_start, threads, is_last)?;
             if self.cancelled() {
@@ -661,6 +749,7 @@ impl Job {
             let audio_secs = chunk_end - buffer_start;
             let playhead = f64::from_bits(PLAYHEAD.load(Ordering::Relaxed));
             let work_ms = stats.whisper_ms + stats.translate_ms.unwrap_or(0);
+            self.record_chunk_ms(work_ms);
             live_log::log(
                 "chunk",
                 serde_json::json!({
@@ -963,4 +1052,29 @@ fn quietest_cut(window: &[f32]) -> usize {
         pos += ENERGY_FRAME;
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_of_chunk_times() {
+        assert_eq!(median_ms(&[]), None);
+        assert_eq!(median_ms(&[1200]), Some(1200));
+        assert_eq!(median_ms(&[3000, 1000]), Some(2000));
+        // One unusually fast or slow chunk does not move it.
+        assert_eq!(median_ms(&[16_000, 7_500, 21_000, 16_500, 36_000]), Some(16_500));
+    }
+
+    #[test]
+    fn keeps_only_the_last_chunk_times() {
+        let mut times = Vec::new();
+        for ms in 1..=PACE_SAMPLES as u64 + 3 {
+            push_recent(&mut times, ms);
+        }
+        assert_eq!(times.len(), PACE_SAMPLES);
+        assert_eq!(times.first(), Some(&4));
+        assert_eq!(times.last(), Some(&(PACE_SAMPLES as u64 + 3)));
+    }
 }

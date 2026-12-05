@@ -3,7 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { onMount, getContext } from "svelte";
+  import { onMount, getContext, untrack } from "svelte";
   import { goto } from "$app/navigation";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import {
@@ -38,6 +38,7 @@
   } from "$lib/stores/watchProgressStore";
   import type { VideoInfo, VideoFile } from "$lib/types/video";
   import { createFadedMediaPlayback } from "$lib/utils/fadedMediaPlayback";
+  import { createControlsVisibility } from "$lib/utils/controlsVisibility";
   import { isAudio } from "$lib/utils/mediaType";
   import {
     applyPipVideoMode,
@@ -73,6 +74,13 @@
     type LiveSubtitleChunk,
     type LiveSubtitleStatus,
   } from "$lib/subtitle/liveSubtitles";
+  import {
+    chunkCovers,
+    chunkPercent,
+    withPercent,
+    type LiveChunkWork,
+    type LiveSubtitleChunkStart,
+  } from "$lib/subtitle/liveProgress";
   import SubtitleStylePanel from "$lib/subtitle/SubtitleStylePanel.svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import {
@@ -126,13 +134,29 @@
   let isMuted = $state($appSettings.isMuted);
 
   // UI state
+  // Set only by the controls controller below: everything that should show or keep the
+  // controls goes through it as activity or a hold.
   let showControls = $state(false);
-  let hideControlsTimeout: ReturnType<typeof setTimeout>;
-  // True while the pointer is resting within the controls zone. Tracked via
-  // mouseenter/mouseleave (which fire reliably on boundary crossing, unlike
-  // mousemove which the WebView coalesces/drops under decode jank) so the
-  // controls stay visible while hovered instead of auto-hiding after the timer.
-  let pointerInControls = false;
+  let controlsZone = $state<HTMLElement | null>(null);
+  const controls = createControlsVisibility({
+    isPointerOverControls: () => controlsZone?.matches(":hover") ?? false,
+    onEvent: (event) => {
+      if (event.kind !== "kept") showControls = event.kind === "show";
+      // Development builds write each change to the dev log, to look into controls
+      // that do not show or hide when they should.
+      // Holds are set from effects: untrack so those effects do not depend on the
+      // fields read here.
+      if (import.meta.env.DEV) {
+        const fields = untrack(() => ({
+          reason: event.reason,
+          holds: event.holds,
+          view: viewMode,
+          playing: isPlaying,
+        }));
+        invoke("log_ui_event", { event: `controls_${event.kind}`, fields }).catch(() => {});
+      }
+    },
+  });
   let showCloseButton = $state(false);
   let hideCloseButtonTimeout: ReturnType<typeof setTimeout>;
   type ViewMode = "cinematic" | "fullscreen" | "pip";
@@ -344,24 +368,66 @@
   let liveNotice = $state("");
   // The notice the viewer dismissed, for the current live subtitles key.
   let liveNoticeDismissed = "";
+  // The chunk the worker is making subtitles for, from its last chunk-start event; null
+  // between chunks, and for the rest of a chunk that had to wait for a model to load,
+  // since its time estimate no longer holds.
+  let liveChunkWork = $state.raw<LiveChunkWork | null>(null);
+  // performance.now(), ticked while the placeholder shows a percent.
+  let liveClock = $state(0);
+  // The chunk the placeholder waits on, while the worker is making it; the percent is
+  // only shown then. Not while the worker is on an earlier chunk, since its progress says
+  // little about when the waited-for moment will be ready.
+  let liveWaitChunk = $derived.by(() => {
+    if (!liveActive || liveError || liveState !== "running" || !liveChunkWork) return null;
+    if (liveReadyAt(currentTime)) return null;
+    return chunkCovers(liveChunkWork, liveWaitingSource()) ? liveChunkWork : null;
+  });
+  $effect(() => {
+    if (!liveWaitChunk || liveWaitChunk.expectedMs === null) return;
+    liveClock = performance.now();
+    const timer = setInterval(() => (liveClock = performance.now()), 250);
+    return () => clearInterval(timer);
+  });
   let livePlaceholder = $derived.by(() => {
     if (!liveActive) return null;
     if (liveError) return `Live subtitles: ${liveError}`;
     if (liveReadyAt(currentTime) || liveState === "done") return null;
-    const lang = liveKey?.translateTo;
-    const what = lang ? `${LIVE_TRANSLATE_NAMES[lang as LiveTranslate]} subtitles` : "subtitles";
-    if (liveWaiting) return `Waiting for ${what}...`;
+    // Named after the track on the line it waits on: while translating, that line may
+    // show the original rather than the translation.
+    const name = waitingLiveId() === LIVE_ORIGINAL_ID
+      ? languageName(liveKey?.language)
+      : liveKey?.translateTo
+        ? LIVE_TRANSLATE_NAMES[liveKey.translateTo as LiveTranslate]
+        : null;
+    const what = name ? `${name} subtitles` : "subtitles";
+    // Translation is part of the chunk's time, so the percent runs until the subtitles
+    // the line shows are ready, whichever track it is.
+    const percent = liveWaitChunk ? chunkPercent(liveWaitChunk, liveClock) : null;
+    if (liveWaiting) return withPercent(`Waiting for ${what}`, percent);
     if (liveState === "loading") return liveLoadingMessage || "Loading speech model...";
-    return `Generating ${what}...`;
+    return withPercent(`Generating ${what}`, percent);
   });
 
   // The line the live placeholder goes on: the first visible live line that is not
   // ready, so a waiting small line says so even while the big line shows a cue.
   let livePlaceholderLine = $derived.by((): 0 | 1 => {
-    const ids = shownLiveIds();
-    const waiting = ids.find((id) => !liveLineReadyAt(id, currentTime)) ?? ids[0];
+    const waiting = waitingLiveId();
     return waiting && waiting !== bigLine ? 1 : 0;
   });
+
+  // The live track the placeholder is for: the first visible one not ready at the
+  // playhead, else the first visible one.
+  function waitingLiveId(): string | undefined {
+    const ids = shownLiveIds();
+    return ids.find((id) => !liveLineReadyAt(id, currentTime)) ?? ids[0];
+  }
+
+  // The moment of speech the placeholder waits on: the playhead, moved by the waiting
+  // line's timing (see liveLineReadyAt).
+  function liveWaitingSource(): number {
+    const id = waitingLiveId();
+    return currentTime - (id ? (subtitleOffsets[id] ?? 0) : 0);
+  }
 
   // ---- Subtitle tracks and the two lines ----
 
@@ -625,7 +691,7 @@
   );
 
   // Hide the OS cursor once the controls have faded during playback, mirroring
-  // the controls-visibility signal. Any mousemove sets showControls = true,
+  // the controls-visibility signal. Any pointer movement shows the controls,
   // which re-reveals the cursor. Kept visible whenever an interactive overlay
   // is open (context menu, next-video card, conversion) and in PiP (separate
   // window) so the user can always click.
@@ -978,11 +1044,24 @@
         listen<LiveSubtitleChunk>("live-subtitle-chunk", (event) =>
           handleLiveChunk(event.payload),
         ),
+        listen<LiveSubtitleChunkStart>("live-subtitle-chunk-start", (event) => {
+          const chunk = event.payload;
+          if (!liveActive || chunk.session_id !== liveSession) return;
+          liveChunkWork = {
+            start: chunk.start,
+            end: chunk.end,
+            expectedMs: chunk.expected_ms,
+            startedAt: performance.now(),
+          };
+        }),
         listen<LiveSubtitleStatus>("live-subtitle-status", (event) => {
           const status = event.payload;
           if (!liveActive || status.session_id !== liveSession) return;
           liveState = status.state;
           if (status.state === "loading") liveLoadingMessage = status.message;
+          // A model loading mid-chunk (or the worker stopping) leaves the chunk's time
+          // estimate meaningless.
+          if (status.state !== "running") liveChunkWork = null;
           // Each restart (a seek) reports it again; once dismissed it stays away.
           if (status.state === "running" && status.message && status.message !== liveNoticeDismissed) {
             liveNotice = status.message;
@@ -1112,7 +1191,7 @@
       if (watchdogTimer !== null) { clearTimeout(watchdogTimer); watchdogTimer = null; }
       // Clear volume menu auto-hide timer
       clearTimeout(volumeMenuAutoTimer);
-      clearTimeout(hideControlsTimeout);
+      controls.destroy();
       clearCountdown();
       revokeNextVideoThumbnail();
       fadedPlayback.destroy();
@@ -1380,15 +1459,13 @@
   }
 
   function flashVolumeMenu() {
-    showControls = true;
-    clearTimeout(hideControlsTimeout);
+    // The key press shows the controls for a moment. Outside PiP the open menu also holds
+    // them up until it closes; in PiP, which hides the menu, the activity alone does.
+    controls.activity("volume key");
     showVolumeMenu = true;
     clearTimeout(volumeMenuAutoTimer);
     volumeMenuAutoTimer = setTimeout(() => {
       showVolumeMenu = false;
-      // Respect the same hover guard as scheduleHideControls — don't yank the
-      // controls (and cursor) away while the pointer is resting over them.
-      if (!pointerInControls) showControls = false;
     }, 1500);
   }
 
@@ -1525,44 +1602,40 @@
     }
   }
 
-  function handleMainContainerMouseMove() {
+  // Pointer movement or a press anywhere over the player counts as activity. Moving
+  // onto the controls also shows them through the hover hold, so a pointermove dropped
+  // by a busy WebView is not the only way back. (Not pointerover: it fires when the
+  // element under a resting pointer changes, e.g. the close button fading, which would
+  // keep bringing the controls back.)
+  function handlePlayerPointerActivity(e: PointerEvent) {
     showCloseButton = true;
     clearTimeout(hideCloseButtonTimeout);
     hideCloseButtonTimeout = setTimeout(() => {
       showCloseButton = false;
     }, 1000);
 
-    // Show controls whenever the mouse moves anywhere over the player
-    showControls = true;
-    scheduleHideControls(2000);
-  }
-
-  function scheduleHideControls(delay: number) {
-    clearTimeout(hideControlsTimeout);
-    hideControlsTimeout = setTimeout(() => {
-      // Don't hide while the pointer is resting over the controls — a bubbling
-      // mousemove would otherwise re-arm this timer right after mouseenter
-      // cleared it, hiding the controls out from under the user.
-      if (pointerInControls) return;
-      if (!showSubtitleStylePanel) showControls = false;
-    }, delay);
+    controls.activity(`pointer ${e.type}`);
   }
 
   function closeSubtitleStylePanel() {
     showSubtitleStylePanel = false;
-    scheduleHideControls(1000);
   }
 
-  function handleControlsEnter() {
-    pointerInControls = true;
-    showControls = true;
-    clearTimeout(hideControlsTimeout);
-  }
-
-  function handleControlsLeave() {
-    pointerInControls = false;
-    scheduleHideControls(500);
-  }
+  // Open menus, the style panel and scrubbing keep the controls up while they last.
+  // Not menus in PiP: its controls hide them, so an open one there would keep the
+  // controls up for good.
+  $effect(() => {
+    controls.hold(
+      "menu",
+      viewMode !== "pip" && (showVolumeMenu || showSubtitleMenu || showAudioMenu),
+    );
+  });
+  $effect(() => {
+    controls.hold("panel", showSubtitleStylePanel);
+  });
+  $effect(() => {
+    controls.hold("scrub", isScrubbing);
+  });
 
   function handleClickOutside(e: MouseEvent) {
     const target = e.target as HTMLElement;
@@ -1911,8 +1984,7 @@
     }
 
     // Show controls briefly when video loads
-    showControls = true;
-    scheduleHideControls(3000);
+    controls.activity("video loaded", 3000);
   }
 
   function handleProgressHover(e: MouseEvent) {
@@ -2298,6 +2370,7 @@
     if (!key) return;
     liveWorkerPos = time;
     liveSessionStart = time;
+    liveChunkWork = null;
     liveError = null;
     // A worker that reached the end reported "done"; until the new session reports its own
     // state, that would hide the "Generating" hint and stop "pause until ready" waiting.
@@ -2398,6 +2471,7 @@
     liveWaitOverride = false;
     liveWorkerPos = 0;
     liveSessionStart = 0;
+    liveChunkWork = null;
     liveCues = [];
     liveOriginalCues = [];
     liveRanges = [];
@@ -2496,12 +2570,14 @@
     liveWaitOverride = false;
     liveWorkerPos = 0;
     liveSessionStart = 0;
+    liveChunkWork = null;
     liveStartWhenReady = false;
     invoke("stop_live_subtitles", { unload, request: newLiveRequest() }).catch(() => {});
   }
 
   function handleLiveChunk(chunk: LiveSubtitleChunk) {
     if (!liveActive || chunk.session_id !== liveSession) return;
+    liveChunkWork = null;
     liveCues = mergeCues(liveCues, chunk.cues, chunk.covered_start, chunk.covered_end);
     liveOriginalCues = mergeCues(
       liveOriginalCues,
@@ -2641,7 +2717,8 @@
 <main
   class="player-container video-player"
   class:hide-cursor={cursorHidden}
-  onmousemove={handleMainContainerMouseMove}
+  onpointermove={handlePlayerPointerActivity}
+  onpointerdown={handlePlayerPointerActivity}
   oncontextmenu={handleContextMenu}
   ondragover={(e) => e.preventDefault()}
   ondrop={(e) => e.preventDefault()}
@@ -2741,7 +2818,7 @@
       onResetSync={resetSubtitleSync}
       onRemove={(line) => chooseSubtitle(line, null)}
       onLineClick={togglePlay}
-      onHoverChange={(hovering) => (hovering ? handleControlsEnter() : handleControlsLeave())}
+      onHoverChange={(hovering) => controls.hold("subtitle", hovering)}
     />
   </div>
 
@@ -2802,8 +2879,9 @@
     class="controls-zone"
     role="region"
     aria-label="Video controls"
-    onmouseenter={handleControlsEnter}
-    onmouseleave={handleControlsLeave}
+    bind:this={controlsZone}
+    onpointerenter={() => controls.hold("hover", true)}
+    onpointerleave={() => controls.hold("hover", false)}
   >
     <div
       class="controls"

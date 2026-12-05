@@ -18,10 +18,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 10.33.2
 
@@ -58,6 +58,14 @@ jobs:
 
       - name: Run pnpm check
         run: pnpm check
+
+      - name: Run frontend tests
+        run: pnpm test
+
+      # tauri build refuses to run when a Tauri npm package and its Rust crate are on
+      # different major.minor versions; catch that here rather than at release time.
+      - name: Check Tauri npm and Rust versions match
+        run: pnpm check:tauri-versions
 
       - name: Run tauri check
         run: pnpm tauri:check
