@@ -163,12 +163,17 @@
       const text = cleanText(cue.text);
       if (!text) return;
       const tokens = text.split(" ");
-      // The words of this cue: from its start up to where the next cue starts.
+      // The words of this cue: from its start up to where the next cue starts. The backend
+      // starts each cue exactly at its first word, so the boundaries are exact.
       const next = cues[c + 1]?.start ?? Infinity;
-      const cueWords = sortedWords.filter(
-        (w) => w.start >= cue.start - 0.05 && w.start < Math.min(next - 0.05, cue.end + 0.5),
-      );
-      const timed = timeTokens(tokens, cueWords);
+      const upTo = Math.min(next, cue.end + 0.5) - 1e-6;
+      const cueWords = sortedWords.filter((w) => w.start >= cue.start - 1e-6 && w.start < upTo);
+      // A cue holding only part of a word (a long run of Chinese or Japanese is split over
+      // several cues) or text that does not match its words is timed by estimate instead.
+      const partial = cueWords.some((w) => w.end > next + 0.01);
+      const wordChars = cueWords.reduce((a, w) => a + letters(w.text), 0);
+      const ratio = wordChars / Math.max(1, letters(text));
+      const timed = partial || ratio < 0.8 || ratio > 1.25 ? null : timeTokens(tokens, cueWords);
       const parts = timed ? splitAtPauses(timed) : [estimateTokens(tokens, cue)];
       for (const part of parts) {
         if (part.length === 0) continue;

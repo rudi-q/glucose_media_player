@@ -420,6 +420,20 @@
     });
   }
 
+  // Word timing for the lyrics. The words are in the language that is sung, so where a
+  // line shows a translation (it has an original cue) its words are left out and the line
+  // is timed by estimate; untranslated parts keep their word timing.
+  let lyricsWords = $derived.by(() => {
+    if (liveOriginalCues.length === 0) return liveWords;
+    const translated = liveOriginalCues;
+    let j = 0;
+    return liveWords.filter((w) => {
+      while (j < translated.length && translated[j].end < w.start) j++;
+      const cue = translated[j];
+      return !(cue && w.start >= cue.start && w.start <= cue.end);
+    });
+  });
+
   // The untranslated lines go under the translated ones only with "Show original
   // subtitles too" on, as in the video player.
   let lyricsOriginals = $derived(
@@ -1291,7 +1305,7 @@
         <p class="lyrics-title">{displayName}</p>
         <LyricsOverlay
                 cues={liveCues}
-                words={liveOriginalCues.length === 0 ? liveWords : []}
+                words={lyricsWords}
                 originalCues={lyricsOriginals}
                 getTime={() => audioEl?.currentTime ?? currentTime}
                 getBeat={() => lyricsBeat}
