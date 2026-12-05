@@ -1,6 +1,7 @@
 // Development-only performance log for live subtitles: one JSON object per line in
 // <local app data>/glucose/logs/live-subtitles.jsonl, for analysing test sessions.
 // It records timings, settings and counts only: no subtitle text and no full file paths.
+// It also takes window freezes, slow file reads and player-controls events.
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -32,6 +33,16 @@ fn set_current_command(name: Option<String>) {
 
 fn current_command() -> Option<String> {
     CURRENT_COMMAND.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+// Lets the player page add its own events to this log: player controls showing and
+// hiding ("controls_*"), to look into controls that do not appear when they should.
+// Other event names are ignored, so the page cannot write arbitrary records.
+#[tauri::command]
+pub(crate) async fn log_ui_event(event: String, fields: Value) {
+    if event.starts_with("controls_") {
+        log(&event, fields);
+    }
 }
 
 // Once the log passes this size it is moved aside (one previous file is kept).
@@ -150,6 +161,23 @@ fn terminal_line(event: &str, r: &Value) -> String {
             text("file").unwrap_or("?"),
             secs("ms"),
         ),
+        "controls_show" | "controls_hide" | "controls_kept" => {
+            let holds = r
+                .get("holds")
+                .and_then(Value::as_array)
+                .map(|h| h.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .filter(|h| !h.is_empty())
+                .map(|h| format!(" | holding: {}", h))
+                .unwrap_or_default();
+            format!(
+                "[controls] {} ({}) | {} view, {}{}",
+                &event["controls_".len()..],
+                text("reason").unwrap_or("?"),
+                text("view").unwrap_or("?"),
+                if r.get("playing").and_then(Value::as_bool) == Some(true) { "playing" } else { "paused" },
+                holds,
+            )
+        }
         _ => format!("[glucose log] {}", r),
     }
 }

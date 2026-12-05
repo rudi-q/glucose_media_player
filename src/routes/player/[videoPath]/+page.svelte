@@ -3,7 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { onMount, getContext } from "svelte";
+  import { onMount, getContext, untrack } from "svelte";
   import { goto } from "$app/navigation";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import {
@@ -38,6 +38,7 @@
   } from "$lib/stores/watchProgressStore";
   import type { VideoInfo, VideoFile } from "$lib/types/video";
   import { createFadedMediaPlayback } from "$lib/utils/fadedMediaPlayback";
+  import { createControlsVisibility } from "$lib/utils/controlsVisibility";
   import { isAudio } from "$lib/utils/mediaType";
   import {
     applyPipVideoMode,
@@ -126,13 +127,29 @@
   let isMuted = $state($appSettings.isMuted);
 
   // UI state
+  // Set only by the controls controller below: everything that should show or keep the
+  // controls goes through it as activity or a hold.
   let showControls = $state(false);
-  let hideControlsTimeout: ReturnType<typeof setTimeout>;
-  // True while the pointer is resting within the controls zone. Tracked via
-  // mouseenter/mouseleave (which fire reliably on boundary crossing, unlike
-  // mousemove which the WebView coalesces/drops under decode jank) so the
-  // controls stay visible while hovered instead of auto-hiding after the timer.
-  let pointerInControls = false;
+  let controlsZone = $state<HTMLElement | null>(null);
+  const controls = createControlsVisibility({
+    isPointerOverControls: () => controlsZone?.matches(":hover") ?? false,
+    onEvent: (event) => {
+      if (event.kind !== "kept") showControls = event.kind === "show";
+      // Development builds write each change to the dev log, to look into controls
+      // that do not show or hide when they should.
+      // Holds are set from effects: untrack so those effects do not depend on the
+      // fields read here.
+      if (import.meta.env.DEV) {
+        const fields = untrack(() => ({
+          reason: event.reason,
+          holds: event.holds,
+          view: viewMode,
+          playing: isPlaying,
+        }));
+        invoke("log_ui_event", { event: `controls_${event.kind}`, fields }).catch(() => {});
+      }
+    },
+  });
   let showCloseButton = $state(false);
   let hideCloseButtonTimeout: ReturnType<typeof setTimeout>;
   type ViewMode = "cinematic" | "fullscreen" | "pip";
@@ -625,7 +642,7 @@
   );
 
   // Hide the OS cursor once the controls have faded during playback, mirroring
-  // the controls-visibility signal. Any mousemove sets showControls = true,
+  // the controls-visibility signal. Any pointer movement shows the controls,
   // which re-reveals the cursor. Kept visible whenever an interactive overlay
   // is open (context menu, next-video card, conversion) and in PiP (separate
   // window) so the user can always click.
@@ -1112,7 +1129,7 @@
       if (watchdogTimer !== null) { clearTimeout(watchdogTimer); watchdogTimer = null; }
       // Clear volume menu auto-hide timer
       clearTimeout(volumeMenuAutoTimer);
-      clearTimeout(hideControlsTimeout);
+      controls.destroy();
       clearCountdown();
       revokeNextVideoThumbnail();
       fadedPlayback.destroy();
@@ -1380,15 +1397,11 @@
   }
 
   function flashVolumeMenu() {
-    showControls = true;
-    clearTimeout(hideControlsTimeout);
+    // The open menu holds the controls up; they hide shortly after it closes.
     showVolumeMenu = true;
     clearTimeout(volumeMenuAutoTimer);
     volumeMenuAutoTimer = setTimeout(() => {
       showVolumeMenu = false;
-      // Respect the same hover guard as scheduleHideControls — don't yank the
-      // controls (and cursor) away while the pointer is resting over them.
-      if (!pointerInControls) showControls = false;
     }, 1500);
   }
 
@@ -1525,44 +1538,35 @@
     }
   }
 
-  function handleMainContainerMouseMove() {
+  // Pointer movement or a press anywhere over the player counts as activity. Moving
+  // onto the controls also shows them through the hover hold, so a pointermove dropped
+  // by a busy WebView is not the only way back. (Not pointerover: it fires when the
+  // element under a resting pointer changes, e.g. the close button fading, which would
+  // keep bringing the controls back.)
+  function handlePlayerPointerActivity(e: PointerEvent) {
     showCloseButton = true;
     clearTimeout(hideCloseButtonTimeout);
     hideCloseButtonTimeout = setTimeout(() => {
       showCloseButton = false;
     }, 1000);
 
-    // Show controls whenever the mouse moves anywhere over the player
-    showControls = true;
-    scheduleHideControls(2000);
-  }
-
-  function scheduleHideControls(delay: number) {
-    clearTimeout(hideControlsTimeout);
-    hideControlsTimeout = setTimeout(() => {
-      // Don't hide while the pointer is resting over the controls — a bubbling
-      // mousemove would otherwise re-arm this timer right after mouseenter
-      // cleared it, hiding the controls out from under the user.
-      if (pointerInControls) return;
-      if (!showSubtitleStylePanel) showControls = false;
-    }, delay);
+    controls.activity(`pointer ${e.type}`);
   }
 
   function closeSubtitleStylePanel() {
     showSubtitleStylePanel = false;
-    scheduleHideControls(1000);
   }
 
-  function handleControlsEnter() {
-    pointerInControls = true;
-    showControls = true;
-    clearTimeout(hideControlsTimeout);
-  }
-
-  function handleControlsLeave() {
-    pointerInControls = false;
-    scheduleHideControls(500);
-  }
+  // Open menus, the style panel and scrubbing keep the controls up while they last.
+  $effect(() => {
+    controls.hold("menu", showVolumeMenu || showSubtitleMenu || showAudioMenu);
+  });
+  $effect(() => {
+    controls.hold("panel", showSubtitleStylePanel);
+  });
+  $effect(() => {
+    controls.hold("scrub", isScrubbing);
+  });
 
   function handleClickOutside(e: MouseEvent) {
     const target = e.target as HTMLElement;
@@ -1911,8 +1915,7 @@
     }
 
     // Show controls briefly when video loads
-    showControls = true;
-    scheduleHideControls(3000);
+    controls.activity("video loaded", 3000);
   }
 
   function handleProgressHover(e: MouseEvent) {
@@ -2641,7 +2644,8 @@
 <main
   class="player-container video-player"
   class:hide-cursor={cursorHidden}
-  onmousemove={handleMainContainerMouseMove}
+  onpointermove={handlePlayerPointerActivity}
+  onpointerdown={handlePlayerPointerActivity}
   oncontextmenu={handleContextMenu}
   ondragover={(e) => e.preventDefault()}
   ondrop={(e) => e.preventDefault()}
@@ -2741,7 +2745,7 @@
       onResetSync={resetSubtitleSync}
       onRemove={(line) => chooseSubtitle(line, null)}
       onLineClick={togglePlay}
-      onHoverChange={(hovering) => (hovering ? handleControlsEnter() : handleControlsLeave())}
+      onHoverChange={(hovering) => controls.hold("subtitle", hovering)}
     />
   </div>
 
@@ -2802,8 +2806,9 @@
     class="controls-zone"
     role="region"
     aria-label="Video controls"
-    onmouseenter={handleControlsEnter}
-    onmouseleave={handleControlsLeave}
+    bind:this={controlsZone}
+    onpointerenter={() => controls.hold("hover", true)}
+    onpointerleave={() => controls.hold("hover", false)}
   >
     <div
       class="controls"

@@ -59,6 +59,9 @@ jobs:
       - name: Run pnpm check
         run: pnpm check
 
+      - name: Run frontend tests
+        run: pnpm test
+
       - name: Run tauri check
         run: pnpm tauri:check
 
