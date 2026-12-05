@@ -365,8 +365,14 @@
     if (!liveActive) return null;
     if (liveError) return `Live subtitles: ${liveError}`;
     if (liveReadyAt(currentTime) || liveState === "done") return null;
-    const lang = liveKey?.translateTo;
-    const what = lang ? `${LIVE_TRANSLATE_NAMES[lang as LiveTranslate]} subtitles` : "subtitles";
+    // Named after the track on the line it waits on: while translating, that line may
+    // show the original rather than the translation.
+    const name = waitingLiveId() === LIVE_ORIGINAL_ID
+      ? languageName(liveKey?.language)
+      : liveKey?.translateTo
+        ? LIVE_TRANSLATE_NAMES[liveKey.translateTo as LiveTranslate]
+        : null;
+    const what = name ? `${name} subtitles` : "subtitles";
     if (liveWaiting) return `Waiting for ${what}...`;
     if (liveState === "loading") return liveLoadingMessage || "Loading speech model...";
     return `Generating ${what}...`;
@@ -375,10 +381,16 @@
   // The line the live placeholder goes on: the first visible live line that is not
   // ready, so a waiting small line says so even while the big line shows a cue.
   let livePlaceholderLine = $derived.by((): 0 | 1 => {
-    const ids = shownLiveIds();
-    const waiting = ids.find((id) => !liveLineReadyAt(id, currentTime)) ?? ids[0];
+    const waiting = waitingLiveId();
     return waiting && waiting !== bigLine ? 1 : 0;
   });
+
+  // The live track the placeholder is for: the first visible one not ready at the
+  // playhead, else the first visible one.
+  function waitingLiveId(): string | undefined {
+    const ids = shownLiveIds();
+    return ids.find((id) => !liveLineReadyAt(id, currentTime)) ?? ids[0];
+  }
 
   // ---- Subtitle tracks and the two lines ----
 
