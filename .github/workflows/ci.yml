@@ -59,6 +59,11 @@ jobs:
       - name: Run pnpm check
         run: pnpm check
 
+      # tauri build refuses to run when a Tauri npm package and its Rust crate are on
+      # different major.minor versions; catch that here rather than at release time.
+      - name: Check Tauri npm and Rust versions match
+        run: pnpm check:tauri-versions
+
       - name: Run tauri check
         run: pnpm tauri:check
 
