@@ -1163,6 +1163,8 @@
         flushLiveCache();
         lyricsOn = false;
       }
+      // The player is gone: a save that fails from here on is not tried again.
+      liveKey = null;
       // Release the speech model this player loaded.
       if (liveUsed) {
         invoke('stop_live_subtitles', { unload: true, request: newLiveRequest() }).catch(() => {});
