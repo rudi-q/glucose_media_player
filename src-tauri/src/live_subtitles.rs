@@ -160,6 +160,9 @@ struct LiveChunk {
     // The untranslated cues when `cues` are a translation, else empty. Shown under the
     // translation when dual subtitles are on.
     original_cues: Vec<LiveCue>,
+    // Every word of the chunk with Whisper's own timing, in the spoken language. The audio
+    // player's lyrics light up word by word with these.
+    words: Vec<LiveCue>,
 }
 
 // Sent when the worker starts making subtitles for a chunk, so the player can say how far
@@ -594,9 +597,15 @@ impl Job {
 
     fn run(self) -> Result<(), String> {
         let session_started = std::time::Instant::now();
+        // Whisper gets every core but one or two, so playback, the window and the visualizer
+        // keep a core to run on and do not stutter while it works.
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(MAX_THREADS))
-            .unwrap_or(4) as i32;
+            .map(|n| {
+                let n = n.get();
+                let reserve = if n >= 8 { 2 } else { 1 };
+                n.saturating_sub(reserve).clamp(1, MAX_THREADS)
+            })
+            .unwrap_or(3) as i32;
         let model_started = std::time::Instant::now();
         let whisper_cached = self.cached.is_some();
         let Some(ctx) = self.load_model()? else {
@@ -724,7 +733,7 @@ impl Job {
                     expected_ms: self.expected_chunk_ms(),
                 },
             );
-            let (cues, original_cues, resume, stats) =
+            let (cues, original_cues, words, resume, stats) =
                 self.transcribe(&mut whisper, &buffer[..cut], buffer_start, threads, is_last)?;
             if self.cancelled() {
                 return Ok(());
@@ -783,6 +792,7 @@ impl Job {
                     covered_end: chunk_end,
                     cues,
                     original_cues,
+                    words,
                 },
             );
 
@@ -860,7 +870,7 @@ impl Job {
         offset: f64,
         threads: i32,
         is_last: bool,
-    ) -> Result<(Vec<LiveCue>, Vec<LiveCue>, Option<f64>, ChunkStats), String> {
+    ) -> Result<(Vec<LiveCue>, Vec<LiveCue>, Vec<LiveCue>, Option<f64>, ChunkStats), String> {
         let mut stats = ChunkStats::default();
         let whisper_started = std::time::Instant::now();
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -893,7 +903,7 @@ impl Job {
         };
         if let Err(e) = state.full(params, input) {
             if self.cancelled() {
-                return Ok((Vec::new(), Vec::new(), None, stats));
+                return Ok((Vec::new(), Vec::new(), Vec::new(), None, stats));
             }
             return Err(format!("Transcription failed: {}", e));
         }
@@ -916,11 +926,13 @@ impl Job {
         };
         if let Some(time) = resume {
             cues.retain(|c| c.start < time);
+            // The words from there on are transcribed again with the next chunk.
+            words.retain(|w| w.start < time);
         }
         // A session cancelled during transcription (for example by a seek) should not
         // spend CPU on translation while its replacement starts.
         if self.cancelled() {
-            return Ok((Vec::new(), Vec::new(), None, stats));
+            return Ok((Vec::new(), Vec::new(), Vec::new(), None, stats));
         }
         // Translate when a model covers this chunk's speech language; otherwise, and if
         // translation fails, the original text is shown, which beats showing nothing.
@@ -957,7 +969,15 @@ impl Job {
                 })
                 .collect()
         };
-        Ok((to_live(cues), to_live(originals), resume, stats))
+        let words = words
+            .into_iter()
+            .map(|w| LiveCue {
+                start: w.start,
+                end: w.end,
+                text: w.text,
+            })
+            .collect();
+        Ok((to_live(cues), to_live(originals), words, resume, stats))
     }
 }
 

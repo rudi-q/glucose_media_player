@@ -48,6 +48,10 @@ struct CacheFile {
     // written before dual subtitles existed; those parts then show the translation only.
     #[serde(default)]
     original_cues: Vec<CachedCue>,
+    // Each word with its timing, for the audio player's word-by-word lyrics. Missing in
+    // files written before it existed, and in those the video player writes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    words: Vec<CachedCue>,
 }
 
 #[derive(Serialize)]
@@ -56,6 +60,7 @@ pub struct LiveCacheData {
     ranges: Vec<[f64; 2]>,
     cues: Vec<CachedCue>,
     original_cues: Vec<CachedCue>,
+    words: Vec<CachedCue>,
 }
 
 fn cache_dir() -> Result<PathBuf, String> {
@@ -136,6 +141,7 @@ pub async fn load_live_cache(
             ranges: file.ranges,
             cues: file.cues,
             original_cues: file.original_cues,
+            words: file.words,
         }))
     })
     .await
@@ -151,6 +157,8 @@ pub async fn save_live_cache(
     ranges: Vec<[f64; 2]>,
     cues: Vec<CachedCue>,
     original_cues: Vec<CachedCue>,
+    // Left out by the video player, which shows whole cues.
+    words: Option<Vec<CachedCue>>,
 ) -> Result<(), String> {
     crate::blocking(move || {
         if ranges.is_empty() {
@@ -171,6 +179,7 @@ pub async fn save_live_cache(
             ranges,
             cues,
             original_cues,
+            words: words.unwrap_or_default(),
         })
         .map_err(|e| e.to_string())?;
 
