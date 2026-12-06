@@ -421,17 +421,23 @@
   }
 
   // Word timing for the lyrics. The words are in the language that is sung, so where a
-  // line shows a translation (it has an original cue) its words are left out and the line
-  // is timed by estimate; untranslated parts keep their word timing. A translated line
-  // owns its words from its start up to where the next line starts: its shown end is
-  // pulled in to leave a gap, and a word can start in that gap.
+  // line shows a translation its words are left out and the line is timed by estimate;
+  // untranslated parts keep their word timing. An original (translated) cue owns its
+  // words from its start up to the next original cue or the next untranslated line,
+  // whichever comes first: its shown end is pulled in to leave a gap a word can start in,
+  // and the translation's own lines (rebuilt over whole sentences) are no boundary.
   let lyricsWords = $derived.by(() => {
     if (liveOriginalCues.length === 0) return liveWords;
-    const starts = [...new Set([...liveCues, ...liveOriginalCues].map((c) => c.start))].sort((a, b) => a - b);
-    let k = 0;
-    const owned = liveOriginalCues.map((o) => {
-      while (k < starts.length && starts[k] <= o.start + 1e-6) k++;
-      return [o.start, k < starts.length ? starts[k] : o.end + 0.5] as const;
+    const originals = liveOriginalCues;
+    // Lines left in the sung language: they overlap no original cue.
+    const untranslatedStarts = liveCues
+      .filter((c) => !originals.some((o) => c.start < o.end && c.end > o.start))
+      .map((c) => c.start);
+    const owned = originals.map((o, i) => {
+      const nextOriginal = originals[i + 1]?.start ?? Infinity;
+      const nextUntranslated = untranslatedStarts.find((t) => t > o.start + 1e-6) ?? Infinity;
+      const end = Math.min(nextOriginal, nextUntranslated);
+      return [o.start, end === Infinity ? o.end + 0.5 : end] as const;
     });
     let j = 0;
     return liveWords.filter((w) => {
