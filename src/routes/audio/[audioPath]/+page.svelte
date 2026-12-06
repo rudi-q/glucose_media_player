@@ -422,15 +422,22 @@
 
   // Word timing for the lyrics. The words are in the language that is sung, so where a
   // line shows a translation (it has an original cue) its words are left out and the line
-  // is timed by estimate; untranslated parts keep their word timing.
+  // is timed by estimate; untranslated parts keep their word timing. A translated line
+  // owns its words from its start up to where the next line starts: its shown end is
+  // pulled in to leave a gap, and a word can start in that gap.
   let lyricsWords = $derived.by(() => {
     if (liveOriginalCues.length === 0) return liveWords;
-    const translated = liveOriginalCues;
+    const starts = [...new Set([...liveCues, ...liveOriginalCues].map((c) => c.start))].sort((a, b) => a - b);
+    let k = 0;
+    const owned = liveOriginalCues.map((o) => {
+      while (k < starts.length && starts[k] <= o.start + 1e-6) k++;
+      return [o.start, k < starts.length ? starts[k] : o.end + 0.5] as const;
+    });
     let j = 0;
     return liveWords.filter((w) => {
-      while (j < translated.length && translated[j].end < w.start) j++;
-      const cue = translated[j];
-      return !(cue && w.start >= cue.start && w.start <= cue.end);
+      while (j < owned.length && owned[j][1] <= w.start) j++;
+      const span = owned[j];
+      return !(span && w.start >= span[0] && w.start < span[1]);
     });
   });
 
