@@ -1,3 +1,5 @@
+Title: Reliable playback controls & live subtitle progress
+
 Glucose 4.1.2 makes the playback controls appear reliably and shows how far along live subtitles are. It includes the 4.1.1 fix for live subtitles closing Glucose on many PCs.
 
 ## Fixed in 4.1.2
