@@ -130,7 +130,7 @@
   const LYRICS_MODES: { id: LyricsMode; label: string; detail: string }[] = [
     { id: 'live', label: 'Live', detail: 'Plays now, lyrics catch up' },
     { id: 'wait', label: 'Live, wait if behind', detail: 'Pauses when lyrics fall behind' },
-    { id: 'whole', label: 'Whole song first', detail: 'Prepares all lyrics, then plays' },
+    { id: 'whole', label: 'Whole song first', detail: 'Most accurate model, then plays' },
   ];
   function readLyricsMode(): LyricsMode {
     const raw = readStorage(LYRICS_MODE_KEY);
@@ -138,6 +138,8 @@
   }
   let lyricsMode = $state<LyricsMode>(readLyricsMode());
   let showLyricsMenu = $state(false);
+  // The model whole-song lyrics use: the most accurate one installed (from the last check).
+  let wholeSongModel = '';
   // True while the player has paused the song itself to wait for lyrics; only then does
   // it resume it, so a pause the listener made is never undone.
   let lyricsHold = $state(false);
@@ -279,9 +281,21 @@
     }
     if (!changed) return;
     lyricsHoldOverride = false;
+    if (liveLoading || !liveKey || !audioEl) return;
+    if (mode === 'whole') {
+      // Lyrics made so far by a weaker model are prepared again with the best one: save
+      // them, then reload, which sets the weaker cache aside (see loadLiveSession).
+      wholeSongModel = (await invoke<string | null>('whole_file_subtitle_model').catch(() => null)) ?? '';
+      if (!lyricsOn || lyricsMode !== 'whole' || !liveKey) return;
+      if (wholeSongModel && liveModel && liveModel !== wholeSongModel) {
+        flushLiveCache();
+        loadLiveSession(liveKey, audioEl.currentTime);
+        return;
+      }
+    }
     // Whole-song mode works through to the end from the first gap; the live modes work
     // from the playhead. Restart the worker where the new mode wants it.
-    if (!liveLoading && liveKey && audioEl) startLiveWorker(audioEl.currentTime);
+    startLiveWorker(audioEl.currentTime);
     checkLyricsHold();
   }
 
@@ -374,11 +388,16 @@
     liveModel = '';
     liveDirty = false;
     try {
+      if (lyricsMode === 'whole') {
+        wholeSongModel = (await invoke<string | null>('whole_file_subtitle_model').catch(() => null)) ?? '';
+      }
       const cached = await invoke<LiveCacheData | null>('load_live_cache', { ...key });
       if (!lyricsOn || liveKey !== key) return;
       // A cache without word timings (written before they were kept, or by the video
-      // player) is transcribed again, so the words light up when they are sung.
-      if (cached && (cached.cues.length === 0 || (cached.words?.length ?? 0) > 0)) {
+      // player) is transcribed again, so the words light up when they are sung. So is one
+      // from a weaker model than the best installed, when preparing the whole song.
+      const weaker = lyricsMode === 'whole' && !!wholeSongModel && cached?.model !== wholeSongModel;
+      if (cached && !weaker && (cached.cues.length === 0 || (cached.words?.length ?? 0) > 0)) {
         liveCues = cached.cues;
         liveOriginalCues = cached.original_cues;
         liveWords = cached.words ?? [];

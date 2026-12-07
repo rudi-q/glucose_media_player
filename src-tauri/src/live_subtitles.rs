@@ -37,6 +37,31 @@ const LIVE_MODELS: &[(&str, &str)] = &[
     ("ggml-tiny.bin", "tiny"),
 ];
 
+// Models for lyrics prepared before a song plays (whole_file), most accurate first. Not
+// racing the playhead, these can afford the slow large model, which hears singing over
+// loud music far better than the small ones.
+const WHOLE_FILE_MODELS: &[(&str, &str)] = &[
+    ("ggml-large-v3-turbo-q5_0.bin", "large-v3-turbo"),
+    ("ggml-small.bin", "small"),
+    ("ggml-small-q5_1.bin", "small-q5_1"),
+    ("ggml-base.bin", "base"),
+    ("ggml-tiny.bin", "tiny"),
+];
+
+// Label and path of the most accurate installed model, for whole-file sessions.
+pub(crate) fn find_whole_file_model() -> Option<(&'static str, String)> {
+    WHOLE_FILE_MODELS.iter().find_map(|(file, label)| {
+        super::find_model_path(file).map(|path| (*label, path.to_string_lossy().into_owned()))
+    })
+}
+
+/// The model lyrics prepared for a whole song would use (the most accurate installed),
+/// or None when no Whisper model is installed.
+#[tauri::command]
+pub async fn whole_file_subtitle_model() -> Option<String> {
+    find_whole_file_model().map(|(label, _)| label.to_string())
+}
+
 // Label and path of the model live mode would use right now, if any is installed.
 pub(crate) fn find_live_model() -> Option<(&'static str, String)> {
     LIVE_MODELS.iter().find_map(|(file, label)| {
@@ -295,7 +320,8 @@ pub async fn start_live_subtitles(
                 translate::check_installed(source, target)?;
             }
         }
-        find_live_model().ok_or_else(|| "No Whisper model installed. Download one from the Settings page.".to_string())
+        let model = if whole_file == Some(true) { find_whole_file_model() } else { find_live_model() };
+        model.ok_or_else(|| "No Whisper model installed. Download one from the Settings page.".to_string())
     })();
 
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
