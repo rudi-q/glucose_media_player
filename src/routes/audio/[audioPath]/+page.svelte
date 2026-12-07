@@ -10,7 +10,7 @@
   import { createFadedMediaPlayback } from '$lib/utils/fadedMediaPlayback';
   import { getFadeDurationMs } from '$lib/utils/playerPreferences';
   import { formatDuration } from '$lib/utils/time';
-  import { X, Minus, Maximize, Minimize, Minimize2, Play, Pause, Volume1, Volume2, VolumeX, Home, MicVocal } from 'lucide-svelte';
+  import { X, Minus, Maximize, Minimize, Minimize2, Play, Pause, Volume1, Volume2, VolumeX, Home, MicVocal, Check } from 'lucide-svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { setWindowTitle } from '$lib/utils/windowTitle';
   import {
@@ -122,6 +122,27 @@
   // Whether the viewer wants lyrics; remembered, so the next song starts with them.
   const LYRICS_KEY = 'glucose_audio_lyrics';
   let lyricsOn = $state(false);
+  // How lyrics keep up with the song, like the video player's live subtitle options:
+  // "live" plays at once and the lyrics catch up, "wait" pauses the song where its lyrics
+  // are not ready yet, "whole" prepares the lyrics of the whole song before it plays.
+  type LyricsMode = 'live' | 'wait' | 'whole';
+  const LYRICS_MODE_KEY = 'glucose_audio_lyrics_mode';
+  const LYRICS_MODES: { id: LyricsMode; label: string; detail: string }[] = [
+    { id: 'live', label: 'Live', detail: 'Plays now, lyrics catch up' },
+    { id: 'wait', label: 'Live, wait if behind', detail: 'Pauses when lyrics fall behind' },
+    { id: 'whole', label: 'Whole song first', detail: 'Prepares all lyrics, then plays' },
+  ];
+  function readLyricsMode(): LyricsMode {
+    const raw = readStorage(LYRICS_MODE_KEY);
+    return raw === 'wait' || raw === 'whole' ? raw : 'live';
+  }
+  let lyricsMode = $state<LyricsMode>(readLyricsMode());
+  let showLyricsMenu = $state(false);
+  // True while the player has paused the song itself to wait for lyrics; only then does
+  // it resume it, so a pause the listener made is never undone.
+  let lyricsHold = $state(false);
+  // Play pressed during a wait: don't wait for these lyrics after all.
+  let lyricsHoldOverride = false;
   let lyricsLayer = $state<HTMLElement | null>(null);
   let liveCues = $state<VttCue[]>([]);
   let liveOriginalCues = $state<VttCue[]>([]);
@@ -168,13 +189,101 @@
     return !!findRange(liveRanges, time) || (duration > 0 && duration - time < 1);
   }
 
+  // Whether lyrics are ready from `time` for a few seconds on (or to the end), so a song
+  // that paused for its lyrics does not stop again a moment after resuming.
+  function lyricsReadyAhead(time: number): boolean {
+    if (!lyricsReadyAt(time)) return false;
+    if (time < liveSessionStart) return true;
+    const range = findRange(liveRanges, time);
+    return !range || range[1] >= Math.min(time + 6, duration - 1);
+  }
+
+  // Whether the whole song is transcribed. Ranges are merged, so that is one range from
+  // the start to the end.
+  function wholeSongReady(): boolean {
+    if (liveState === 'done' && liveSessionStart <= 0.5) return true;
+    const first = liveRanges[0];
+    return !!first && duration > 0 && first[0] <= 0.5 && first[1] >= duration - 1;
+  }
+
+  // How much of the song is transcribed, 0 to 1.
+  let lyricsCoverage = $derived(
+    duration > 0
+      ? Math.min(1, liveRanges.reduce((sum, [s, e]) => sum + Math.max(0, Math.min(e, duration) - s), 0) / duration)
+      : 0,
+  );
+
+  let preparingWhole = $derived(lyricsOn && lyricsMode === 'whole' && !liveError && !wholeSongReady());
+
   let lyricsStatus = $derived.by((): string | null => {
     if (!lyricsOn) return null;
     if (liveError) return liveError;
+    if (liveState === 'loading' && liveRanges.length === 0) return liveLoadingMessage || 'Loading speech model…';
+    if (preparingWhole) return `Preparing lyrics · ${Math.floor(lyricsCoverage * 100)}%`;
     if (liveState === 'done' || lyricsReadyAt(currentTime)) return null;
-    if (liveState === 'loading') return liveLoadingMessage || 'Loading speech model…';
+    if (lyricsHold) return 'Waiting for lyrics…';
     return 'Listening for lyrics…';
   });
+
+  // Pauses the song where the lyrics mode says to wait, and resumes it once they are
+  // ready. Called whenever the playhead, the transcribed ranges or the worker change.
+  function checkLyricsHold() {
+    if (!audioEl) return;
+    const time = audioEl.currentTime;
+    let wait = false;
+    if (lyricsOn && !liveError && liveState !== 'error') {
+      if (lyricsMode === 'whole') wait = !wholeSongReady();
+      else if (lyricsMode === 'wait' && liveState !== 'done') {
+        // Once waiting, resume only with some lyrics in hand; while playing, stop only
+        // where there are none.
+        wait = lyricsHold ? !lyricsReadyAhead(time) : !lyricsReadyAt(time);
+      }
+    }
+    if (!wait) {
+      lyricsHoldOverride = false;
+      endLyricsHold();
+      return;
+    }
+    if (lyricsHoldOverride) return;
+    if (isPlaying) {
+      lyricsHold = true;
+      fadedPlayback.pause().catch(() => {});
+    }
+  }
+
+  function endLyricsHold() {
+    if (!lyricsHold) return;
+    lyricsHold = false;
+    fadedPlayback.play().catch((err) => console.log('Resume after lyrics wait failed:', err));
+  }
+
+  // The first moment from the start of the song that is not transcribed yet.
+  function firstLyricsGap(): number {
+    const first = liveRanges[0];
+    return first && first[0] <= 0.5 ? first[1] : 0;
+  }
+
+  // Picks a mode from the lyrics menu, turning lyrics on if they were off.
+  async function chooseLyricsMode(mode: LyricsMode | 'off') {
+    showLyricsMenu = false;
+    if (mode === 'off') {
+      if (lyricsOn) await toggleLyrics();
+      return;
+    }
+    const changed = mode !== lyricsMode;
+    lyricsMode = mode;
+    writeStorage(LYRICS_MODE_KEY, mode);
+    if (!lyricsOn) {
+      await toggleLyrics();
+      return;
+    }
+    if (!changed) return;
+    lyricsHoldOverride = false;
+    // Whole-song mode works through to the end from the first gap; the live modes work
+    // from the playhead. Restart the worker where the new mode wants it.
+    if (!liveLoading && liveKey && audioEl) startLiveWorker(audioEl.currentTime);
+    checkLyricsHold();
+  }
 
   function flashLyricsNotice(message: string) {
     lyricsNotice = message;
@@ -197,6 +306,7 @@
     const intent = ++lyricsIntent;
     if (lyricsOn) {
       disableLyrics();
+      endLyricsHold();
       writeStorage(LYRICS_KEY, 'false');
       return;
     }
@@ -244,6 +354,7 @@
     liveSessionStart = 0;
     liveStartWhenReady = false;
     liveLoading = false;
+    lyricsHoldOverride = false;
     invoke('stop_live_subtitles', { unload, request: newLiveRequest() }).catch(() => {});
   }
 
@@ -285,18 +396,23 @@
       return;
     }
     liveLoading = false;
-    startLiveAtPlayhead(audioEl.currentTime ?? time);
+    startLiveWorker(audioEl.currentTime ?? time);
   }
 
-  function startLiveAtPlayhead(now: number) {
-    const target = findRange(liveRanges, now)?.[1] ?? now;
+  // Starts the worker where lyrics are missing: after the playhead in the live modes, or
+  // from the start of the song when preparing the whole song.
+  function startLiveWorker(now: number) {
+    const target = lyricsMode === 'whole' ? firstLyricsGap() : (findRange(liveRanges, now)?.[1] ?? now);
     if (duration > 0 && target >= duration - 0.5) {
       // Everything from here to the end is already transcribed.
       liveWorkerPos = target;
       liveState = 'done';
+      invoke('stop_live_subtitles', { unload: false, request: newLiveRequest() }).catch(() => {});
+      checkLyricsHold();
       return;
     }
     startLiveAt(target);
+    checkLyricsHold();
   }
 
   async function startLiveAt(time: number, retried = false) {
@@ -314,6 +430,8 @@
         ...key,
         request,
         startSecs: time,
+        // Preparing the whole song: no need to stay near the playhead.
+        wholeFile: lyricsMode === 'whole',
       });
       if (!lyricsOn || liveKey !== key || liveSession !== info.session_id) return;
       liveModel = info.model;
@@ -346,6 +464,7 @@
     liveRanges = addRange(liveRanges, chunk.covered_start, chunk.covered_end);
     liveWorkerPos = chunk.covered_end;
     scheduleLiveSave();
+    checkLyricsHold();
 
     // The worker ran into a range transcribed earlier: skip past it.
     const range = findRange(liveRanges, chunk.covered_start);
@@ -364,6 +483,7 @@
     liveState = status.state;
     if (status.state === 'loading') liveLoadingMessage = status.message;
     if (status.state === 'error') liveError = status.message;
+    checkLyricsHold();
   }
 
   // After any seek: the worker moves to wherever lyrics are missing from the new spot.
@@ -375,12 +495,17 @@
     // While the cache loads no worker is needed yet. After a start that found the rest of
     // the song cached (no worker, liveSession 0), a seek into a gap still starts one.
     if (liveLoading) return;
+    if (lyricsMode === 'wait') lyricsHoldOverride = false;
+    checkLyricsHold();
+    // Preparing the whole song goes on from where it is, wherever the listener seeks.
+    if (lyricsMode === 'whole' && liveState !== 'done') return;
     const target = findRange(liveRanges, time)?.[1] ?? time;
     if (duration > 0 && target >= duration - 0.5) return;
     if (Math.abs(target - liveWorkerPos) > 0.5) startLiveAt(target);
   }
 
   function sendLivePlayhead() {
+    if (lyricsOn) checkLyricsHold();
     if (!lyricsOn || Date.now() - livePlayheadSentAt < 1000) return;
     livePlayheadSentAt = Date.now();
     invoke('update_live_subtitles_playhead', { time: audioEl?.currentTime ?? currentTime }).catch(() => {});
@@ -762,6 +887,13 @@
 
   async function togglePlay() {
     if (!audioEl) return;
+    if (lyricsHold) {
+      // Play pressed while the song waits for its lyrics: play now instead.
+      lyricsHold = false;
+      lyricsHoldOverride = true;
+    } else if (!isPlaying && lyricsOn && lyricsMode !== 'live') {
+      lyricsHoldOverride = true;
+    }
     if (isPlaying) {
       await fadedPlayback.pause();
     } else {
@@ -830,6 +962,10 @@
 
     if (e.key === 'Escape') {
       e.preventDefault();
+      if (showLyricsMenu) {
+        showLyricsMenu = false;
+        return;
+      }
       goBack();
       return;
     }
@@ -1000,7 +1136,7 @@
   function showControls() {
     controlsVisible = true;
     clearTimeout(hideControlsTimer);
-    if (!showVolumeMenu && !controlsEl?.matches(':focus-within') && !controlsEl?.matches(':hover')) {
+    if (!showVolumeMenu && !showLyricsMenu && !controlsEl?.matches(':focus-within') && !controlsEl?.matches(':hover')) {
       hideControlsTimer = setTimeout(() => {
         if (isPlaying) controlsVisible = false;
       }, 2500);
@@ -1062,6 +1198,8 @@
       }
       // Lyrics stay on for the next song; the model stays loaded for it.
       if (lyricsOn && outgoingPath && outgoingPath !== path) {
+        lyricsHold = false;
+        lyricsHoldOverride = false;
         flushLiveCache();
         loadLiveSession(
           {
@@ -1265,6 +1403,12 @@
 
 </script>
 
+<svelte:window
+        onclick={(e) => {
+    if (showLyricsMenu && !(e.target as HTMLElement | null)?.closest('.lyrics-control')) showLyricsMenu = false;
+  }}
+/>
+
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
         class="root"
@@ -1322,6 +1466,7 @@
                 originalCues={lyricsOriginals}
                 getTime={() => audioEl?.currentTime ?? currentTime}
                 getBeat={() => lyricsBeat}
+                progress={preparingWhole ? lyricsCoverage : null}
                 status={lyricsStatus}
         />
       </div>
@@ -1416,16 +1561,49 @@
               </div>
             {/if}
           </div>
-          <button
-                  class="control-button"
-                  class:active={lyricsOn}
-                  onclick={toggleLyrics}
-                  data-tooltip={lyricsOn ? 'Hide lyrics (C)' : 'Live lyrics (C)'}
-                  aria-label={lyricsOn ? 'Hide lyrics (C)' : 'Live lyrics (C)'}
-                  aria-pressed={lyricsOn}
-          >
-            <MicVocal size={20} />
-          </button>
+          <div class="lyrics-control">
+            <button
+                    class="control-button"
+                    class:active={lyricsOn}
+                    onclick={() => { showLyricsMenu = !showLyricsMenu; }}
+                    data-tooltip={showLyricsMenu ? undefined : 'Lyrics (C)'}
+                    aria-label="Lyrics (C)"
+                    aria-haspopup="menu"
+                    aria-expanded={showLyricsMenu}
+            >
+              <MicVocal size={20} />
+            </button>
+            {#if showLyricsMenu}
+              <div class="lyrics-menu" role="menu" aria-label="Lyrics">
+                <p class="lyrics-menu-title">Lyrics</p>
+                {#each LYRICS_MODES as mode (mode.id)}
+                  <button
+                          class="lyrics-menu-item"
+                          class:selected={lyricsOn && lyricsMode === mode.id}
+                          role="menuitemradio"
+                          aria-checked={lyricsOn && lyricsMode === mode.id}
+                          onclick={() => chooseLyricsMode(mode.id)}
+                  >
+                    <span class="lyrics-menu-check"><Check size={14} /></span>
+                    <span class="lyrics-menu-text">
+                      <span class="lyrics-menu-label">{mode.label}</span>
+                      <span class="lyrics-menu-detail">{mode.detail}</span>
+                    </span>
+                  </button>
+                {/each}
+                <button
+                        class="lyrics-menu-item"
+                        class:selected={!lyricsOn}
+                        role="menuitemradio"
+                        aria-checked={!lyricsOn}
+                        onclick={() => chooseLyricsMode('off')}
+                >
+                  <span class="lyrics-menu-check"><Check size={14} /></span>
+                  <span class="lyrics-menu-text"><span class="lyrics-menu-label">Off</span></span>
+                </button>
+              </div>
+            {/if}
+          </div>
           <button class="control-button" onclick={togglePipMode} data-tooltip="PiP (P)" aria-label="Picture in Picture (P)">
             <Minimize2 size={20} />
           </button>
@@ -1460,8 +1638,13 @@
       liveStartWhenReady = false;
       if (lyricsOn && liveKey) {
         liveLoading = false;
-        startLiveAtPlayhead(audioEl.currentTime);
+        startLiveWorker(audioEl.currentTime);
       }
+    }
+    // A song whose lyrics are prepared first waits for them instead of starting.
+    if (lyricsOn && lyricsMode === 'whole' && !wholeSongReady()) {
+      lyricsHold = true;
+      return;
     }
     fadedPlayback.play().catch((err) => console.log('Auto-play prevented:', err));
   }}
@@ -1608,6 +1791,86 @@
     white-space: nowrap;
     pointer-events: none;
     animation: lyrics-in 0.3s ease both;
+  }
+
+  .lyrics-control {
+    position: relative;
+  }
+
+  .lyrics-menu {
+    position: absolute;
+    bottom: 100%;
+    right: -0.5rem;
+    margin-bottom: 0.5rem;
+    min-width: 15rem;
+    padding: 0.4rem;
+    background: rgba(20, 24, 30, 0.92);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 10px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6);
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .lyrics-menu-title {
+    margin: 0.3rem 0.6rem 0.4rem;
+    font-size: 0.7rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.45);
+  }
+
+  .lyrics-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    width: 100%;
+    padding: 0.5rem 0.6rem;
+    border: none;
+    border-radius: 7px;
+    background: none;
+    color: rgba(255, 255, 255, 0.85);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .lyrics-menu-item:hover,
+  .lyrics-menu-item:focus-visible {
+    background: rgba(255, 255, 255, 0.08);
+    outline: none;
+  }
+
+  .lyrics-menu-check {
+    display: flex;
+    width: 14px;
+    color: hsl(205, 100%, 72%);
+    visibility: hidden;
+  }
+
+  .lyrics-menu-item.selected .lyrics-menu-check {
+    visibility: visible;
+  }
+
+  .lyrics-menu-text {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+  }
+
+  .lyrics-menu-label {
+    font-size: 0.85rem;
+    font-weight: 500;
+  }
+
+  .lyrics-menu-detail {
+    font-size: 0.72rem;
+    color: rgba(255, 255, 255, 0.5);
   }
 
   .control-button.active {

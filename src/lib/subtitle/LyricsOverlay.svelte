@@ -28,9 +28,13 @@
     getBeat?: () => number;
     // Shown when no lyric is ready for this moment: loading, listening, an error.
     status?: string | null;
+    // How far the lyrics are prepared, 0 to 1, shown as a bar under the status; null for
+    // none.
+    progress?: number | null;
   }
 
-  let { cues, words = [], originalCues = [], getTime, getBeat, status = null }: Props = $props();
+  let { cues, words = [], originalCues = [], getTime, getBeat, status = null, progress = null }: Props =
+    $props();
 
   interface Word {
     text: string;
@@ -379,6 +383,11 @@
         </div>
       {:else}
         <p class="status">{item.text}</p>
+        {#if progress !== null}
+          <div class="status-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
+            <span style="width: {Math.max(2, progress * 100)}%"></span>
+          </div>
+        {/if}
       {/if}
     </div>
   {/each}
@@ -465,6 +474,24 @@
     color: rgba(255, 255, 255, 0.9);
     text-shadow: 0 2px 12px rgba(0, 0, 0, 0.8);
     animation: status-breathe 2.4s ease-in-out infinite;
+  }
+
+  .status-bar {
+    width: min(260px, 50vw);
+    height: 4px;
+    margin: 0.9rem auto 0;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.15);
+    overflow: hidden;
+  }
+
+  .status-bar span {
+    display: block;
+    height: 100%;
+    border-radius: 2px;
+    background: hsl(var(--hue, 210), 95%, 70%);
+    box-shadow: 0 0 10px hsla(var(--hue, 210), 95%, 66%, 0.7);
+    transition: width 0.6s ease;
   }
 
   .dots {

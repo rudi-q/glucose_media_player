@@ -273,6 +273,9 @@ pub async fn start_live_subtitles(
     // Language code to translate speech into, if any: "de", "fr", "es", "ru", "tr", "it",
     // "nl" for English speech, or "en" for speech in the languages translate.rs covers.
     translate_to: Option<String>,
+    // Transcribe to the end without waiting for the playhead, for lyrics prepared before a
+    // song plays. Left out by the video player.
+    whole_file: Option<bool>,
 ) -> Result<LiveSessionInfo, String> {
     // Checked before the file checks, to skip them, and after, so a start overtaken
     // meanwhile reports that rather than an error about a setting the viewer may have
@@ -346,6 +349,7 @@ pub async fn start_live_subtitles(
         cancel,
         ffmpeg,
         unload_gen,
+        whole_file: whole_file.unwrap_or(false),
     };
     std::thread::spawn(move || {
         let app = job.app.clone();
@@ -416,6 +420,8 @@ struct Job {
     ffmpeg: Arc<Mutex<Option<Child>>>,
     // `LiveState::unloads` when the session started.
     unload_gen: u64,
+    // Work through to the end rather than staying MAX_LEAD_SECS ahead of the playhead.
+    whole_file: bool,
 }
 
 // Reaps FFmpeg however the job ends (finished, cancelled or failed).
@@ -846,6 +852,9 @@ impl Job {
 
     // Blocks while the transcription is far enough ahead of the playhead.
     fn wait_for_playhead(&self, next_start: f64) {
+        if self.whole_file {
+            return;
+        }
         let mut paused = false;
         while !self.cancelled() {
             let playhead = f64::from_bits(PLAYHEAD.load(Ordering::Relaxed));
