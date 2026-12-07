@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { whatsNewReleases } from "./whatsNew";
+import { selectReleases, versionLabel, whatsNewReleases } from "./whatsNew";
 
 const versions = (current: string, lastSeen: string | null, existingUser = true) =>
   whatsNewReleases(current, lastSeen, existingUser).map((r) => r.version);
@@ -51,5 +51,31 @@ describe("whatsNewReleases", () => {
     const [release] = whatsNewReleases("4.1.0", "4.0.0", true);
     expect(release.summary.length).toBeGreaterThan(0);
     expect(release.highlights.length).toBeGreaterThan(0);
+  });
+});
+
+describe("selectReleases", () => {
+  const release = (version: string) => ({ version, summary: version, highlights: [] });
+  // Written out of order, as a new entry added in the wrong place would be.
+  const unordered = [release("4.0"), release("4.2"), release("3.7"), release("4.1")];
+  const pick = (current: string, lastSeen: string | null) =>
+    selectReleases(unordered, current, lastSeen, true).map((r) => r.version);
+
+  it("lists versions newest first whatever order they are written in", () => {
+    expect(pick("4.2.0", "3.7.1")).toEqual(["4.2", "4.1", "4.0"]);
+  });
+
+  it("falls back to the newest versions, not the first ones written", () => {
+    expect(pick("4.2.0", null)).toEqual(["4.2", "4.1"]);
+  });
+});
+
+describe("versionLabel", () => {
+  it("drops a .0 minor and keeps every other one", () => {
+    expect(versionLabel("4.0")).toBe("4");
+    expect(versionLabel("4.1")).toBe("4.1");
+    expect(versionLabel("4.10")).toBe("4.10");
+    expect(versionLabel("10.0")).toBe("10");
+    expect(versionLabel("4.20")).toBe("4.20");
   });
 });

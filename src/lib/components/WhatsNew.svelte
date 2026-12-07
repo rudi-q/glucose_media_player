@@ -12,7 +12,7 @@
     ScanFace,
     Sparkles,
   } from "lucide-svelte";
-  import type { WhatsNewAction, WhatsNewRelease } from "$lib/utils/whatsNew";
+  import { versionLabel, type WhatsNewAction, type WhatsNewRelease } from "$lib/utils/whatsNew";
   import { trapFocus } from "$lib/utils/trapFocus";
 
   // One-time "What's new" screen after an update (see whatsNew.ts): one feature version,
@@ -41,11 +41,6 @@
   };
   let done = $state<Partial<Record<WhatsNewAction, boolean>>>({});
   let single = $derived(releases.length === 1 ? releases[0] : null);
-
-  // "4" for 4.0, "4.1" for 4.1.
-  function versionLabel(majorMinor: string): string {
-    return majorMinor.endsWith(".0") ? majorMinor.slice(0, -2) : majorMinor;
-  }
   // An action that opens Settings closes this screen at once, without the fade: while it
   // faded out, its focus trap could pull focus back from Settings.
   let closingForAction = $state(false);

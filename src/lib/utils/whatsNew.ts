@@ -102,6 +102,12 @@ const UNKNOWN_START_LIMIT = 2;
 // Checked whole, so "4.1.invalid" is not read as 4.1.
 const APP_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
+// "4" for 4.0, "4.1" for 4.1, "4.10" for 4.10: a feature version as the screen names it.
+export function versionLabel(featureVersion: string): string {
+  const [major, minor] = featureVersion.split(".");
+  return minor === "0" ? major : featureVersion;
+}
+
 // "4.0" from "4.0.2".
 function featureVersion(version: string): string {
   return version.split(".").slice(0, 2).join(".");
@@ -125,9 +131,21 @@ export function whatsNewReleases(
   lastSeen: string | null,
   existingUser: boolean,
 ): WhatsNewRelease[] {
-  const upToCurrent = RELEASES.filter(
+  return selectReleases(RELEASES, current, lastSeen, existingUser);
+}
+
+// whatsNewReleases over any list of releases, for tests.
+export function selectReleases(
+  releases: WhatsNewRelease[],
+  current: string,
+  lastSeen: string | null,
+  existingUser: boolean,
+): WhatsNewRelease[] {
+  // Sorted here rather than trusting the order the list is written in, so a new entry
+  // added in the wrong place cannot change what "newest" means.
+  const upToCurrent = releases.filter(
     (r) => compareFeatureVersions(r.version, featureVersion(current)) <= 0,
-  );
+  ).sort((a, b) => compareFeatureVersions(b.version, a.version));
   if (lastSeen === null && !existingUser) return [];
   // Not known, or a stored value not in the format the app writes: the newest few.
   // Closing the screen stores the right version.
