@@ -961,8 +961,12 @@ impl Job {
         };
         if let Some(time) = resume {
             cues.retain(|c| c.start < time);
-            // The words from there on are transcribed again with the next chunk.
+            // The words from there on are transcribed again with the next chunk, and none
+            // kept runs into it, so a word at the boundary is not shown twice.
             words.retain(|w| w.start < time);
+            for w in &mut words {
+                w.end = w.end.min(time);
+            }
         }
         // A session cancelled during transcription (for example by a seek) should not
         // spend CPU on translation while its replacement starts.

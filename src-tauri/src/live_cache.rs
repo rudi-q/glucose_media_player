@@ -127,12 +127,15 @@ pub async fn load_live_cache(
             return Ok(None);
         }
         // Results from a weaker model than the one live mode would use now are not reused,
-        // so the better model's output replaces them.
+        // so the better model's output replaces them. Lyrics prepared with the most
+        // accurate installed model (see find_whole_file_model) are kept, whatever live
+        // mode prefers.
+        let whole_file_model = super::live_subtitles::find_whole_file_model().map(|(label, _)| label);
         if let (Some(cached), Some(current)) = (
             super::live_subtitles::model_rank(&file.model),
             super::live_subtitles::preferred_model().and_then(super::live_subtitles::model_rank),
         ) {
-            if cached > current {
+            if cached > current && whole_file_model != Some(file.model.as_str()) {
                 return Ok(None);
             }
         }

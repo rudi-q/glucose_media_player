@@ -145,6 +145,9 @@
   let lyricsHold = $state(false);
   // Play pressed during a wait: don't wait for these lyrics after all.
   let lyricsHoldOverride = false;
+  // Lyrics are being turned back on from the last song (the model check is pending);
+  // in whole-song mode the song waits for that rather than starting.
+  let lyricsRestorePending = false;
   let lyricsLayer = $state<HTMLElement | null>(null);
   let liveCues = $state<VttCue[]>([]);
   let liveOriginalCues = $state<VttCue[]>([]);
@@ -269,7 +272,13 @@
   async function chooseLyricsMode(mode: LyricsMode | 'off') {
     showLyricsMenu = false;
     if (mode === 'off') {
-      if (lyricsOn) await toggleLyrics();
+      // Also cancels a turn-on still waiting on its model check.
+      lyricsIntent++;
+      writeStorage(LYRICS_KEY, 'false');
+      if (lyricsOn) {
+        disableLyrics();
+        endLyricsHold();
+      }
       return;
     }
     const changed = mode !== lyricsMode;
@@ -281,7 +290,13 @@
     }
     if (!changed) return;
     lyricsHoldOverride = false;
-    if (liveLoading || !liveKey || !audioEl) return;
+    if (!liveKey || !audioEl) return;
+    if (liveLoading) {
+      // A cache still loading was checked against the old mode: load it again for this
+      // one (a new key object, so the earlier load drops out).
+      loadLiveSession({ ...liveKey }, audioEl.currentTime);
+      return;
+    }
     if (mode === 'whole') {
       // Lyrics made so far by a weaker model are prepared again with the best one: save
       // them, then reload, which sets the weaker cache aside (see loadLiveSession).
@@ -305,11 +320,17 @@
     lyricsNoticeTimer = setTimeout(() => { lyricsNotice = null; }, 4000);
   }
 
+  // Whether a model the current lyrics mode can use is installed. Whole-song mode takes
+  // any model, the most accurate first; the live modes need one of the fast ones.
   async function liveModelInstalled(): Promise<boolean> {
     try {
-      const model = await invoke<string | null>('live_subtitle_model');
-      livePreferredModel = model ?? '';
-      return model !== null;
+      const [live, whole] = await Promise.all([
+        invoke<string | null>('live_subtitle_model'),
+        invoke<string | null>('whole_file_subtitle_model'),
+      ]);
+      livePreferredModel = live ?? '';
+      wholeSongModel = whole ?? '';
+      return lyricsMode === 'whole' ? whole !== null : live !== null;
     } catch (err) {
       console.log('Live model check failed:', err);
       return false;
@@ -327,7 +348,11 @@
     const installed = await liveModelInstalled();
     if (intent !== lyricsIntent) return;
     if (!installed) {
-      flashLyricsNotice('Live lyrics need a speech model. Download one in Settings.');
+      flashLyricsNotice(
+        lyricsMode !== 'whole' && wholeSongModel
+          ? 'Live lyrics need a fast speech model (small). Try Whole song first, or download one in Settings.'
+          : 'Lyrics need a speech model. Download one in Settings.',
+      );
       return;
     }
     writeStorage(LYRICS_KEY, 'true');
@@ -472,6 +497,7 @@
       }
       liveError = String(err);
       liveState = 'error';
+      checkLyricsHold();
     }
   }
 
@@ -1295,8 +1321,12 @@
     // Lyrics come back on if they were on for the last song and a model is still there.
     if (readStorage(LYRICS_KEY) === 'true') {
       const intent = lyricsIntent;
+      lyricsRestorePending = true;
       liveModelInstalled().then((installed) => {
+        lyricsRestorePending = false;
         if (installed && intent === lyricsIntent && !lyricsOn) enableLyrics();
+        // Not turned back on after all: let a song held for its lyrics play.
+        if (!lyricsOn) endLyricsHold();
       });
     }
 
@@ -1660,8 +1690,9 @@
         startLiveWorker(audioEl.currentTime);
       }
     }
-    // A song whose lyrics are prepared first waits for them instead of starting.
-    if (lyricsOn && lyricsMode === 'whole' && !wholeSongReady()) {
+    // A song whose lyrics are prepared first waits for them instead of starting, also
+    // while lyrics are still being turned back on from the last song.
+    if ((lyricsOn || lyricsRestorePending) && lyricsMode === 'whole' && !wholeSongReady()) {
       lyricsHold = true;
       return;
     }

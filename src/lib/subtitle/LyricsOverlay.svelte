@@ -292,7 +292,9 @@
     const i = lineIndexAt(now + LINE_LEAD_SECS);
     const at = i >= 0 ? lines[i] : null;
     const next = lines[i + 1];
-    if (status) {
+    // While lyrics are being prepared, the status and its progress bar have a place of
+    // their own (below), shown whether or not a line is up.
+    if (status && progress === null) {
       out.push({ kind: "status", key: "status", text: status });
     } else {
       // A break: the dots fill from the end of the last line to the start of the next.
@@ -383,14 +385,18 @@
         </div>
       {:else}
         <p class="status">{item.text}</p>
-        {#if progress !== null}
-          <div class="status-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
-            <span style="width: {Math.max(2, progress * 100)}%"></span>
-          </div>
-        {/if}
       {/if}
     </div>
   {/each}
+
+  {#if progress !== null}
+    <div class="preparing">
+      {#if status}<p class="status">{status}</p>{/if}
+      <div class="status-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
+        <span style="width: {Math.max(2, progress * 100)}%"></span>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -474,6 +480,15 @@
     color: rgba(255, 255, 255, 0.9);
     text-shadow: 0 2px 12px rgba(0, 0, 0, 0.8);
     animation: status-breathe 2.4s ease-in-out infinite;
+  }
+
+  /* Preparation progress: below the lines, so both can show at once. */
+  .preparing {
+    position: absolute;
+    left: 50%;
+    top: 74%;
+    transform: translateX(-50%);
+    text-align: center;
   }
 
   .status-bar {
