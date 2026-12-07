@@ -53,15 +53,20 @@ jobs:
 
       # The release text comes from RELEASE_NOTES.md. It is also baked into latest.json,
       # so the in-app update popup shows it; editing the release on GitHub afterwards does
-      # not reach the popup. The popup shows the first two lines, so the file starts with
+      # not reach the popup. The popup shows the first two lines, so the text starts with
       # a one-sentence summary.
+      # An optional first line "Title: <text>" names the release "Glucose vX.Y.Z: <text>".
+      # It is taken out of the text, so neither the release page nor the popup shows it.
       - name: Read release notes
         id: notes
         shell: bash
         run: |
+          title=$(sed -n '1s/^Title:[[:space:]]*//p' RELEASE_NOTES.md | tr -d '\r')
           {
+            echo "title=$title"
             echo 'body<<GLUCOSE_RELEASE_NOTES_EOF'
-            cat RELEASE_NOTES.md
+            # Without the title line and the blank lines after it.
+            awk 'NR == 1 && /^Title:/ { skip = 1; next } skip && /^[[:space:]]*$/ { next } { skip = 0; print }' RELEASE_NOTES.md
             echo
             echo 'GLUCOSE_RELEASE_NOTES_EOF'
           } >> "$GITHUB_OUTPUT"
@@ -85,7 +90,7 @@ jobs:
         with:
           # Use tag name if triggered by tag push, otherwise use manual input
           tagName: ${{ github.event.inputs.version || github.ref_name }}
-          releaseName: 'Glucose ${{ github.event.inputs.version || github.ref_name }}'
+          releaseName: "Glucose ${{ github.event.inputs.version || github.ref_name }}${{ steps.notes.outputs.title && format(': {0}', steps.notes.outputs.title) || '' }}"
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: true
           prerelease: false

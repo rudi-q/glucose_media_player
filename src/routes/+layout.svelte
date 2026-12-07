@@ -88,8 +88,7 @@
   import { getAppVersion } from "$lib/utils/version";
   import {
     LAST_SEEN_VERSION_KEY,
-    shouldShowWhatsNew,
-    whatsNewHighlights,
+    whatsNewReleases,
     type WhatsNewAction,
   } from "$lib/utils/whatsNew";
   import PlayerPreferencesPicker, {
@@ -534,15 +533,15 @@
   let showOnboarding = $state(_isFirstRun);
 
   // "What's new" after an update to a new feature version (see whatsNew.ts): shown once,
-  // only in the library and never over onboarding or Settings. Fresh installs and patch
-  // updates just record the version.
+  // only in the library and never over onboarding or Settings, with every feature version
+  // since the one last seen. Fresh installs and patch updates just record the version.
   const appVersion = getAppVersion();
-  const whatsNewPending = shouldShowWhatsNew(
+  const whatsNewItems = whatsNewReleases(
     appVersion,
     readStorage(LAST_SEEN_VERSION_KEY),
     !_isFirstRun,
   );
-  const whatsNewItems = whatsNewHighlights(appVersion) ?? [];
+  const whatsNewPending = whatsNewItems.length > 0;
   if (!whatsNewPending) {
     writeStorage(LAST_SEEN_VERSION_KEY, appVersion);
   }
@@ -2072,7 +2071,7 @@
 {/if}
 
 {#if appReady && showWhatsNew}
-  <WhatsNew version={appVersion} highlights={whatsNewItems} onAction={whatsNewAction} onClose={closeWhatsNew} />
+  <WhatsNew version={appVersion} releases={whatsNewItems} onAction={whatsNewAction} onClose={closeWhatsNew} />
 {/if}
 
 <!-- First-Run Onboarding -->

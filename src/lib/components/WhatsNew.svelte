@@ -12,18 +12,20 @@
     ScanFace,
     Sparkles,
   } from "lucide-svelte";
-  import { RELEASE_SUMMARY, type WhatsNewAction, type WhatsNewHighlight } from "$lib/utils/whatsNew";
+  import { versionLabel, type WhatsNewAction, type WhatsNewRelease } from "$lib/utils/whatsNew";
   import { trapFocus } from "$lib/utils/trapFocus";
 
-  // One-time "What's new" screen after an update (see whatsNew.ts).
+  // One-time "What's new" screen after an update (see whatsNew.ts): one feature version,
+  // or several, newest first, when the last update was more than one release ago.
   let {
     version,
-    highlights,
+    releases,
     onAction,
     onClose,
   }: {
+    // The installed version, for the release notes link.
     version: string;
-    highlights: WhatsNewHighlight[];
+    releases: WhatsNewRelease[];
     // Returns true when the action is done in place (the button then shows "Done").
     onAction: (action: WhatsNewAction) => boolean;
     onClose: () => void;
@@ -38,7 +40,7 @@
     sparkles: Sparkles,
   };
   let done = $state<Partial<Record<WhatsNewAction, boolean>>>({});
-  let majorMinor = $derived(version.split(".").slice(0, 2).join("."));
+  let single = $derived(releases.length === 1 ? releases[0] : null);
   // An action that opens Settings closes this screen at once, without the fade: while it
   // faded out, its focus trap could pull focus back from Settings.
   let closingForAction = $state(false);
@@ -66,34 +68,45 @@
     role="dialog"
     aria-modal="true"
     aria-labelledby="wn-title"
-    aria-describedby={RELEASE_SUMMARY ? "wn-summary" : undefined}
+    aria-describedby="wn-summary"
     tabindex="-1"
     use:trapFocus
   >
     <div class="wn-header">
       <div class="wn-badge"><PartyPopper size={22} /></div>
-      <h2 id="wn-title">What's new in Glucose {majorMinor.endsWith(".0") ? majorMinor.slice(0, -2) : majorMinor}</h2>
-      {#if RELEASE_SUMMARY}
-        <p id="wn-summary" class="wn-summary">{RELEASE_SUMMARY}</p>
+      {#if single}
+        <h2 id="wn-title">What's new in Glucose {versionLabel(single.version)}</h2>
+        <p id="wn-summary" class="wn-summary">{single.summary}</p>
+      {:else}
+        <h2 id="wn-title">What's new in Glucose</h2>
+        <p id="wn-summary" class="wn-summary">Everything new since your last update, newest first.</p>
       {/if}
     </div>
 
     <div class="wn-body">
-      {#each highlights as h (h.title)}
-        {@const Icon = ICONS[h.icon]}
-        {@const action = h.action}
-        <div class="wn-item">
-          <div class="wn-icon"><Icon size={18} /></div>
-          <div class="wn-text">
-            <div class="wn-item-title">{h.title}</div>
-            <div class="wn-item-desc">{h.text}</div>
+      {#each releases as release (release.version)}
+        {#if !single}
+          <section class="wn-release" aria-labelledby="wn-release-{release.version}">
+            <h3 id="wn-release-{release.version}">Glucose {versionLabel(release.version)}</h3>
+            <p class="wn-release-summary">{release.summary}</p>
+          </section>
+        {/if}
+        {#each release.highlights as h (h.title)}
+          {@const Icon = ICONS[h.icon]}
+          {@const action = h.action}
+          <div class="wn-item">
+            <div class="wn-icon"><Icon size={18} /></div>
+            <div class="wn-text">
+              <div class="wn-item-title">{h.title}</div>
+              <div class="wn-item-desc">{h.text}</div>
+            </div>
+            {#if action && done[action]}
+              <span class="wn-done"><Check size={14} /> Done</span>
+            {:else if action}
+              <button class="wn-action" onclick={() => act(action)}>{h.actionLabel}</button>
+            {/if}
           </div>
-          {#if action && done[action]}
-            <span class="wn-done"><Check size={14} /> Done</span>
-          {:else if action}
-            <button class="wn-action" onclick={() => act(action)}>{h.actionLabel}</button>
-          {/if}
-        </div>
+        {/each}
       {/each}
     </div>
 
@@ -178,6 +191,28 @@
     display: flex;
     flex-direction: column;
     gap: 0.625rem;
+  }
+
+  .wn-release {
+    padding-top: 0.5rem;
+  }
+
+  .wn-release:first-child {
+    padding-top: 0;
+  }
+
+  h3 {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: #fff;
+    margin: 0 0 0.25rem;
+  }
+
+  .wn-release-summary {
+    font-size: 0.8rem;
+    line-height: 1.5;
+    color: var(--color-text-muted);
+    margin: 0;
   }
 
   .wn-item {
