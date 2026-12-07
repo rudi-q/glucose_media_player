@@ -274,14 +274,23 @@
     if (mode === 'off') {
       // Also cancels a turn-on still waiting on its model check.
       lyricsIntent++;
+      lyricsRestorePending = false;
       writeStorage(LYRICS_KEY, 'false');
-      if (lyricsOn) {
-        disableLyrics();
-        endLyricsHold();
-      }
+      if (lyricsOn) disableLyrics();
+      // Also a song held while saved lyrics were being turned back on.
+      endLyricsHold();
       return;
     }
     const changed = mode !== lyricsMode;
+    if (changed && lyricsOn && mode !== 'whole') {
+      // The live modes need a fast model; with only the large one installed, stay in
+      // whole-song mode and say so.
+      const live = await invoke<string | null>('live_subtitle_model').catch(() => null);
+      if (live === null) {
+        flashLyricsNotice('Live lyrics need a fast speech model (small). Download one in Settings.');
+        return;
+      }
+    }
     lyricsMode = mode;
     writeStorage(LYRICS_MODE_KEY, mode);
     if (!lyricsOn) {
@@ -348,6 +357,9 @@
     const installed = await liveModelInstalled();
     if (intent !== lyricsIntent) return;
     if (!installed) {
+      // A song held while saved lyrics were being turned back on plays after all.
+      lyricsRestorePending = false;
+      endLyricsHold();
       flashLyricsNotice(
         lyricsMode !== 'whole' && wholeSongModel
           ? 'Live lyrics need a fast speech model (small). Try Whole song first, or download one in Settings.'
@@ -355,6 +367,7 @@
       );
       return;
     }
+    lyricsRestorePending = false;
     writeStorage(LYRICS_KEY, 'true');
     enableLyrics();
   }
@@ -1323,8 +1336,10 @@
       const intent = lyricsIntent;
       lyricsRestorePending = true;
       liveModelInstalled().then((installed) => {
+        // A later choice (a mode picked, Off) owns the lyrics and the song from here.
+        if (intent !== lyricsIntent) return;
         lyricsRestorePending = false;
-        if (installed && intent === lyricsIntent && !lyricsOn) enableLyrics();
+        if (installed && !lyricsOn) enableLyrics();
         // Not turned back on after all: let a song held for its lyrics play.
         if (!lyricsOn) endLyricsHold();
       });
@@ -1692,7 +1707,7 @@
     }
     // A song whose lyrics are prepared first waits for them instead of starting, also
     // while lyrics are still being turned back on from the last song.
-    if ((lyricsOn || lyricsRestorePending) && lyricsMode === 'whole' && !wholeSongReady()) {
+    if ((lyricsOn || lyricsRestorePending) && lyricsMode === 'whole' && !liveError && !wholeSongReady()) {
       lyricsHold = true;
       return;
     }
