@@ -276,6 +276,7 @@
     if (mode === 'off') {
       // Also cancels a turn-on still waiting on its model check.
       lyricsIntent++;
+      pendingLyricsMode = null;
       lyricsRestorePending = false;
       writeStorage(LYRICS_KEY, 'false');
       if (lyricsOn) disableLyrics();
@@ -297,6 +298,7 @@
     // This choice owns the lyrics until a later one (another pick, Off, closing the
     // player) bumps the intent; a check still waiting then changes nothing.
     const intent = ++lyricsIntent;
+    pendingLyricsMode = null;
     if (changed && lyricsOn && mode !== 'whole') {
       // The live modes need a fast model; with only the large one installed, stay in
       // whole-song mode and say so.
