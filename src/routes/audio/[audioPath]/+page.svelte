@@ -282,6 +282,9 @@
       return;
     }
     const changed = mode !== lyricsMode;
+    // Picking the mode already in use changes nothing, and must not cancel work still
+    // under way for it (such as a whole-song switch waiting on its model check).
+    if (!changed && lyricsOn) return;
     // This choice owns the lyrics until a later one (another pick, Off, closing the
     // player) bumps the intent; a check still waiting then changes nothing.
     const intent = ++lyricsIntent;
