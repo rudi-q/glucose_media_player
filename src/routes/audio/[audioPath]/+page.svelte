@@ -148,6 +148,8 @@
   // Lyrics are being turned back on from the last song (the model check is pending);
   // in whole-song mode the song waits for that rather than starting.
   let lyricsRestorePending = false;
+  // A switch to this mode still waiting on its model check, if any.
+  let pendingLyricsMode: LyricsMode | null = null;
   let lyricsLayer = $state<HTMLElement | null>(null);
   let liveCues = $state<VttCue[]>([]);
   let liveOriginalCues = $state<VttCue[]>([]);
@@ -283,16 +285,25 @@
     }
     const changed = mode !== lyricsMode;
     // Picking the mode already in use changes nothing, and must not cancel work still
-    // under way for it (such as a whole-song switch waiting on its model check).
-    if (!changed && lyricsOn) return;
+    // under way for it (such as a whole-song switch waiting on its model check). A
+    // switch to another mode still waiting is cancelled: this pick is the later choice.
+    if (!changed && lyricsOn) {
+      if (pendingLyricsMode !== null && pendingLyricsMode !== mode) {
+        lyricsIntent++;
+        pendingLyricsMode = null;
+      }
+      return;
+    }
     // This choice owns the lyrics until a later one (another pick, Off, closing the
     // player) bumps the intent; a check still waiting then changes nothing.
     const intent = ++lyricsIntent;
     if (changed && lyricsOn && mode !== 'whole') {
       // The live modes need a fast model; with only the large one installed, stay in
       // whole-song mode and say so.
+      pendingLyricsMode = mode;
       const live = await invoke<string | null>('live_subtitle_model').catch(() => null);
       if (intent !== lyricsIntent) return;
+      pendingLyricsMode = null;
       if (live === null) {
         flashLyricsNotice('Live lyrics need a fast speech model (small). Download one in Settings.');
         return;
