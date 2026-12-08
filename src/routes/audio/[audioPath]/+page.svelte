@@ -282,10 +282,14 @@
       return;
     }
     const changed = mode !== lyricsMode;
+    // This choice owns the lyrics until a later one (another pick, Off, closing the
+    // player) bumps the intent; a check still waiting then changes nothing.
+    const intent = ++lyricsIntent;
     if (changed && lyricsOn && mode !== 'whole') {
       // The live modes need a fast model; with only the large one installed, stay in
       // whole-song mode and say so.
       const live = await invoke<string | null>('live_subtitle_model').catch(() => null);
+      if (intent !== lyricsIntent) return;
       if (live === null) {
         flashLyricsNotice('Live lyrics need a fast speech model (small). Download one in Settings.');
         return;
@@ -310,7 +314,7 @@
       // Lyrics made so far by a weaker model are prepared again with the best one: save
       // them, then reload, which sets the weaker cache aside (see loadLiveSession).
       wholeSongModel = (await invoke<string | null>('whole_file_subtitle_model').catch(() => null)) ?? '';
-      if (!lyricsOn || lyricsMode !== 'whole' || !liveKey) return;
+      if (intent !== lyricsIntent || !lyricsOn || lyricsMode !== 'whole' || !liveKey) return;
       if (wholeSongModel && liveModel && liveModel !== wholeSongModel) {
         flushLiveCache();
         loadLiveSession(liveKey, audioEl.currentTime);
@@ -415,6 +419,10 @@
   async function loadLiveSession(key: LiveCacheKey, time: number) {
     liveSession = 0;
     liveLoading = true;
+    // Nothing is known about this song's lyrics yet; the last song's "done" or error must
+    // not let it start before its own are ready.
+    liveState = 'loading';
+    liveError = null;
     invoke('stop_live_subtitles', { unload: false, request: newLiveRequest() }).catch(() => {});
     liveKey = key;
     liveWorkerPos = 0;
