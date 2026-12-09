@@ -166,6 +166,8 @@
   let lyricsNoticeTimer: ReturnType<typeof setTimeout> | undefined;
   let liveKey = $state.raw<LiveCacheKey | null>(null);
   let liveModel = '';
+  // Whether the latest worker was started to prepare the whole song.
+  let liveWorkerWhole = false;
   let livePreferredModel = '';
   let liveSession = 0;
   let latestLiveRequest = 0;
@@ -288,12 +290,18 @@
     // Picking the mode already in use changes nothing, and must not cancel work still
     // under way for it (such as a whole-song switch waiting on its model check). A
     // switch to another mode still waiting is cancelled: this pick is the later choice.
+    let resume = false;
     if (!changed && lyricsOn) {
-      if (pendingLyricsMode !== null && pendingLyricsMode !== mode) {
+      if (pendingLyricsMode === null || pendingLyricsMode === mode) return;
+      pendingLyricsMode = null;
+      // That switch also cut short this mode's own setup if it was still under way
+      // (Whole, then Live, then Whole again): finish it here, unless the worker
+      // already prepares the whole song or a cache load will start it.
+      resume = mode === 'whole' && !liveWorkerWhole && !liveLoading;
+      if (!resume) {
         lyricsIntent++;
-        pendingLyricsMode = null;
+        return;
       }
-      return;
     }
     // This choice owns the lyrics until a later one (another pick, Off, closing the
     // player) bumps the intent; a check still waiting then changes nothing.
@@ -317,7 +325,7 @@
       await toggleLyrics();
       return;
     }
-    if (!changed) return;
+    if (!changed && !resume) return;
     lyricsHoldOverride = false;
     if (!liveKey || !audioEl) return;
     if (liveLoading) {
@@ -506,6 +514,7 @@
     const request = newLiveRequest();
     liveSession = request;
     liveUsed = true;
+    liveWorkerWhole = lyricsMode === 'whole';
     try {
       const info = await invoke<LiveSessionInfo>('start_live_subtitles', {
         ...key,
