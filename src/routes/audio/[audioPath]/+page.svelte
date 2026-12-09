@@ -1044,6 +1044,14 @@
   // ── Keyboard shortcuts ──────────────────────────────────────────────────────
 
   function handleKey(e: KeyboardEvent) {
+    // Escape closes the lyrics menu even while one of its buttons has focus (opening it
+    // focuses the lyrics button), before the guard below ignores keys on controls.
+    if (e.key === 'Escape' && showLyricsMenu) {
+      e.preventDefault();
+      showLyricsMenu = false;
+      return;
+    }
+
     const active = document.activeElement;
     if (
             active instanceof HTMLElement &&
@@ -1053,10 +1061,6 @@
 
     if (e.key === 'Escape') {
       e.preventDefault();
-      if (showLyricsMenu) {
-        showLyricsMenu = false;
-        return;
-      }
       goBack();
       return;
     }
