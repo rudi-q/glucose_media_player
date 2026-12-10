@@ -38,10 +38,17 @@ describe('projectedWait', () => {
   });
 
   it('counts whole chunks the worker transcribes before it can skip cached lyrics', () => {
-    // The worker does all of 20-40 before skipping past 25-240: 6 + 1.15 * 20 / 0.5 = 52 s.
+    // The worker does a whole chunk (planned as 15 s) before skipping past 25-240:
+    // 6 + 1.15 * 15 / 0.5 = 40.5 s, not just the 5 s gap.
     const wait = projectedWait({ ...base, x: 0.5, startSecs: 6, playhead: 20, from: 20, ranges: [[0, 20], [25, 240]] });
-    expect(wait).toBeGreaterThan(52);
-    expect(wait).toBeLessThan(54);
+    expect(wait).toBeGreaterThan(40.5);
+    expect(wait).toBeLessThan(42);
+  });
+
+  it('plans chunks short, since the worker can cut one before 20 s', () => {
+    // 18 s to the cached part takes two chunks, not one: about 69 s, over a minute.
+    const wait = projectedWait({ ...base, x: 0.45, startSecs: 6, playhead: 20, from: 20, ranges: [[0, 20], [38, 240]] });
+    expect(wait).toBeGreaterThan(60);
   });
 
   it('waits for the chunk under way even when its time is up', () => {

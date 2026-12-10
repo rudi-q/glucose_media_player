@@ -9,9 +9,13 @@
 
 import type { CoveredRange } from './liveSubtitles';
 
-// Audio the worker transcribes at a time (WINDOW_SECS in src-tauri/src/live_subtitles.rs):
-// a line's lyrics arrive when the whole chunk holding it is done.
-export const CHUNK_SECS = 20;
+// How far the worker gets with each chunk, planned low. It reads WINDOW_SECS (20 s) at a
+// time (src-tauri/src/live_subtitles.rs) but cuts at the quietest moment of the last
+// CUT_SEARCH_SECS (3 s), and goes back to the start of a line the cut runs through, so a
+// chunk can end well short of 20 s. A line's lyrics arrive when the chunk holding it is
+// done. The speed is measured per second of audio a chunk covers, so planning short
+// chunks moves where they end, not how much work the song takes.
+const CHUNK_ADVANCE_SECS = 15;
 // Transcription times vary from chunk to chunk; plan as if it were this much slower.
 const SAFETY = 1.15;
 // And keep this much in hand (seconds), so a slow chunk near the start does not stop the song.
@@ -143,8 +147,8 @@ export interface WaitInput {
 // A worker restarting past a cached stretch: FFmpeg starts again (the model stays loaded).
 const RESTART_SECS = 0.5;
 
-// When the worker will have the lyrics of each stretch of audio. It works in chunks of
-// CHUNK_SECS, transcribing a chunk whole even where part of it is cached already, and
+// When the worker will have the lyrics of each stretch of audio. It works in chunks (see
+// CHUNK_ADVANCE_SECS), transcribing a chunk whole even where part of it is cached already, and
 // skips a cached stretch only once a chunk ends inside it (handleLiveChunk in the audio
 // player restarts it past that stretch).
 function workerSchedule(input: WaitInput): { start: number; end: number; ready: number }[] {
@@ -164,7 +168,7 @@ function workerSchedule(input: WaitInput): { start: number; end: number; ready: 
       t += RESTART_SECS;
       continue;
     }
-    const end = Math.min(pos + CHUNK_SECS, duration);
+    const end = Math.min(pos + CHUNK_ADVANCE_SECS, duration);
     t += (SAFETY * (end - pos)) / x;
     out.push({ start: pos, end, ready: t });
     pos = end;
