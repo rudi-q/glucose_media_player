@@ -37,6 +37,49 @@ const LIVE_MODELS: &[(&str, &str)] = &[
     ("ggml-tiny.bin", "tiny"),
 ];
 
+// Models for lyrics prepared before a song plays (whole_file), most accurate first. Not
+// racing the playhead, these can afford the slow large model, which hears singing over
+// loud music far better than the small ones.
+const WHOLE_FILE_MODELS: &[(&str, &str)] = &[
+    ("ggml-large-v3-turbo-q5_0.bin", "large-v3-turbo"),
+    ("ggml-small.bin", "small"),
+    ("ggml-small-q5_1.bin", "small-q5_1"),
+    ("ggml-base.bin", "base"),
+    ("ggml-tiny.bin", "tiny"),
+];
+
+// Label and path of the most accurate installed model, for whole-file sessions.
+pub(crate) fn find_whole_file_model() -> Option<(&'static str, String)> {
+    WHOLE_FILE_MODELS.iter().find_map(|(file, label)| {
+        super::find_model_path(file).map(|path| (*label, path.to_string_lossy().into_owned()))
+    })
+}
+
+/// The model lyrics prepared for a whole song would use (the most accurate installed),
+/// or None when no Whisper model is installed.
+#[tauri::command]
+pub async fn whole_file_subtitle_model() -> Option<String> {
+    find_whole_file_model().map(|(label, _)| label.to_string())
+}
+
+// Label and path of the installed whole-file model called `label`, if it is installed.
+fn find_whole_file_model_named(label: &str) -> Option<(&'static str, String)> {
+    WHOLE_FILE_MODELS.iter().filter(|(_, l)| *l == label).find_map(|(file, label)| {
+        super::find_model_path(file).map(|path| (*label, path.to_string_lossy().into_owned()))
+    })
+}
+
+/// Every installed model lyrics for a whole song can use, most accurate first. The audio
+/// player picks the best one that will be ready in the time the listener is willing to wait.
+#[tauri::command]
+pub async fn whole_file_subtitle_models() -> Vec<String> {
+    WHOLE_FILE_MODELS
+        .iter()
+        .filter(|(file, _)| super::find_model_path(file).is_some())
+        .map(|(_, label)| label.to_string())
+        .collect()
+}
+
 // Label and path of the model live mode would use right now, if any is installed.
 pub(crate) fn find_live_model() -> Option<(&'static str, String)> {
     LIVE_MODELS.iter().find_map(|(file, label)| {
@@ -160,6 +203,9 @@ struct LiveChunk {
     // The untranslated cues when `cues` are a translation, else empty. Shown under the
     // translation when dual subtitles are on.
     original_cues: Vec<LiveCue>,
+    // Every word of the chunk with Whisper's own timing, in the spoken language. The audio
+    // player's lyrics light up word by word with these.
+    words: Vec<LiveCue>,
 }
 
 // Sent when the worker starts making subtitles for a chunk, so the player can say how far
@@ -270,6 +316,12 @@ pub async fn start_live_subtitles(
     // Language code to translate speech into, if any: "de", "fr", "es", "ru", "tr", "it",
     // "nl" for English speech, or "en" for speech in the languages translate.rs covers.
     translate_to: Option<String>,
+    // Transcribe to the end without waiting for the playhead, for lyrics prepared before a
+    // song plays. Left out by the video player.
+    whole_file: Option<bool>,
+    // With whole_file: the model to use (a label from whole_file_subtitle_models), when
+    // installed; otherwise the most accurate installed one.
+    model: Option<String>,
 ) -> Result<LiveSessionInfo, String> {
     // Checked before the file checks, to skip them, and after, so a start overtaken
     // meanwhile reports that rather than an error about a setting the viewer may have
@@ -289,7 +341,12 @@ pub async fn start_live_subtitles(
                 translate::check_installed(source, target)?;
             }
         }
-        find_live_model().ok_or_else(|| "No Whisper model installed. Download one from the Settings page.".to_string())
+        let model = if whole_file == Some(true) {
+            model.as_deref().and_then(find_whole_file_model_named).or_else(find_whole_file_model)
+        } else {
+            find_live_model()
+        };
+        model.ok_or_else(|| "No Whisper model installed. Download one from the Settings page.".to_string())
     })();
 
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
@@ -343,6 +400,7 @@ pub async fn start_live_subtitles(
         cancel,
         ffmpeg,
         unload_gen,
+        whole_file: whole_file.unwrap_or(false),
     };
     std::thread::spawn(move || {
         let app = job.app.clone();
@@ -413,6 +471,8 @@ struct Job {
     ffmpeg: Arc<Mutex<Option<Child>>>,
     // `LiveState::unloads` when the session started.
     unload_gen: u64,
+    // Work through to the end rather than staying MAX_LEAD_SECS ahead of the playhead.
+    whole_file: bool,
 }
 
 // Reaps FFmpeg however the job ends (finished, cancelled or failed).
@@ -594,9 +654,15 @@ impl Job {
 
     fn run(self) -> Result<(), String> {
         let session_started = std::time::Instant::now();
+        // Whisper gets every core but one or two, so playback, the window and the visualizer
+        // keep a core to run on and do not stutter while it works.
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(MAX_THREADS))
-            .unwrap_or(4) as i32;
+            .map(|n| {
+                let n = n.get();
+                let reserve = if n >= 8 { 2 } else { 1 };
+                n.saturating_sub(reserve).clamp(1, MAX_THREADS)
+            })
+            .unwrap_or(3) as i32;
         let model_started = std::time::Instant::now();
         let whisper_cached = self.cached.is_some();
         let Some(ctx) = self.load_model()? else {
@@ -724,7 +790,7 @@ impl Job {
                     expected_ms: self.expected_chunk_ms(),
                 },
             );
-            let (cues, original_cues, resume, stats) =
+            let (cues, original_cues, words, resume, stats) =
                 self.transcribe(&mut whisper, &buffer[..cut], buffer_start, threads, is_last)?;
             if self.cancelled() {
                 return Ok(());
@@ -783,6 +849,7 @@ impl Job {
                     covered_end: chunk_end,
                     cues,
                     original_cues,
+                    words,
                 },
             );
 
@@ -836,6 +903,9 @@ impl Job {
 
     // Blocks while the transcription is far enough ahead of the playhead.
     fn wait_for_playhead(&self, next_start: f64) {
+        if self.whole_file {
+            return;
+        }
         let mut paused = false;
         while !self.cancelled() {
             let playhead = f64::from_bits(PLAYHEAD.load(Ordering::Relaxed));
@@ -860,7 +930,7 @@ impl Job {
         offset: f64,
         threads: i32,
         is_last: bool,
-    ) -> Result<(Vec<LiveCue>, Vec<LiveCue>, Option<f64>, ChunkStats), String> {
+    ) -> Result<(Vec<LiveCue>, Vec<LiveCue>, Vec<LiveCue>, Option<f64>, ChunkStats), String> {
         let mut stats = ChunkStats::default();
         let whisper_started = std::time::Instant::now();
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -893,7 +963,7 @@ impl Job {
         };
         if let Err(e) = state.full(params, input) {
             if self.cancelled() {
-                return Ok((Vec::new(), Vec::new(), None, stats));
+                return Ok((Vec::new(), Vec::new(), Vec::new(), None, stats));
             }
             return Err(format!("Transcription failed: {}", e));
         }
@@ -916,11 +986,17 @@ impl Job {
         };
         if let Some(time) = resume {
             cues.retain(|c| c.start < time);
+            // The words from there on are transcribed again with the next chunk, and none
+            // kept runs into it, so a word at the boundary is not shown twice.
+            words.retain(|w| w.start < time);
+            for w in &mut words {
+                w.end = w.end.min(time);
+            }
         }
         // A session cancelled during transcription (for example by a seek) should not
         // spend CPU on translation while its replacement starts.
         if self.cancelled() {
-            return Ok((Vec::new(), Vec::new(), None, stats));
+            return Ok((Vec::new(), Vec::new(), Vec::new(), None, stats));
         }
         // Translate when a model covers this chunk's speech language; otherwise, and if
         // translation fails, the original text is shown, which beats showing nothing.
@@ -957,7 +1033,15 @@ impl Job {
                 })
                 .collect()
         };
-        Ok((to_live(cues), to_live(originals), resume, stats))
+        let words = words
+            .into_iter()
+            .map(|w| LiveCue {
+                start: w.start,
+                end: w.end,
+                text: w.text,
+            })
+            .collect();
+        Ok((to_live(cues), to_live(originals), words, resume, stats))
     }
 }
 

@@ -48,6 +48,10 @@ struct CacheFile {
     // written before dual subtitles existed; those parts then show the translation only.
     #[serde(default)]
     original_cues: Vec<CachedCue>,
+    // Each word with its timing, for the audio player's word-by-word lyrics. Missing in
+    // files written before it existed, and in those the video player writes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    words: Vec<CachedCue>,
 }
 
 #[derive(Serialize)]
@@ -56,6 +60,7 @@ pub struct LiveCacheData {
     ranges: Vec<[f64; 2]>,
     cues: Vec<CachedCue>,
     original_cues: Vec<CachedCue>,
+    words: Vec<CachedCue>,
 }
 
 fn cache_dir() -> Result<PathBuf, String> {
@@ -108,6 +113,9 @@ pub async fn load_live_cache(
     audio_stream_index: Option<i64>,
     language: String,
     translate_to: Option<String>,
+    // Return the cache whatever model made it; the caller judges it (the audio player's
+    // whole-song lyrics, which weigh a better model against the wait). Left out otherwise.
+    any_model: Option<bool>,
 ) -> Result<Option<LiveCacheData>, String> {
     crate::blocking(move || {
         let key = make_key(&video_path, audio_stream_index, &language, translate_to)?;
@@ -122,12 +130,17 @@ pub async fn load_live_cache(
             return Ok(None);
         }
         // Results from a weaker model than the one live mode would use now are not reused,
-        // so the better model's output replaces them.
-        if let (Some(cached), Some(current)) = (
+        // so the better model's output replaces them. Lyrics prepared with the most
+        // accurate installed model (see find_whole_file_model) are kept, whatever live
+        // mode prefers.
+        let whole_file_model = super::live_subtitles::find_whole_file_model().map(|(label, _)| label);
+        if any_model == Some(true) {
+            // Judged by the caller.
+        } else if let (Some(cached), Some(current)) = (
             super::live_subtitles::model_rank(&file.model),
             super::live_subtitles::preferred_model().and_then(super::live_subtitles::model_rank),
         ) {
-            if cached > current {
+            if cached > current && whole_file_model != Some(file.model.as_str()) {
                 return Ok(None);
             }
         }
@@ -136,6 +149,7 @@ pub async fn load_live_cache(
             ranges: file.ranges,
             cues: file.cues,
             original_cues: file.original_cues,
+            words: file.words,
         }))
     })
     .await
@@ -151,6 +165,8 @@ pub async fn save_live_cache(
     ranges: Vec<[f64; 2]>,
     cues: Vec<CachedCue>,
     original_cues: Vec<CachedCue>,
+    // Left out by the video player, which shows whole cues.
+    words: Option<Vec<CachedCue>>,
 ) -> Result<(), String> {
     crate::blocking(move || {
         if ranges.is_empty() {
@@ -171,6 +187,7 @@ pub async fn save_live_cache(
             ranges,
             cues,
             original_cues,
+            words: words.unwrap_or_default(),
         })
         .map_err(|e| e.to_string())?;
 
