@@ -681,6 +681,9 @@
   function planWholeSongModel() {
     const { plan, redo } = wholeSongPlan();
     if (redo) {
+      // Saved first, so turning lyrics off before the better model gets far still finds
+      // them next time.
+      flushLiveCache();
       liveCues = [];
       liveOriginalCues = [];
       liveWords = [];
