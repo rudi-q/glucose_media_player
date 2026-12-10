@@ -62,6 +62,24 @@ pub async fn whole_file_subtitle_model() -> Option<String> {
     find_whole_file_model().map(|(label, _)| label.to_string())
 }
 
+// Label and path of the installed whole-file model called `label`, if it is installed.
+fn find_whole_file_model_named(label: &str) -> Option<(&'static str, String)> {
+    WHOLE_FILE_MODELS.iter().filter(|(_, l)| *l == label).find_map(|(file, label)| {
+        super::find_model_path(file).map(|path| (*label, path.to_string_lossy().into_owned()))
+    })
+}
+
+/// Every installed model lyrics for a whole song can use, most accurate first. The audio
+/// player picks the best one that will be ready in the time the listener is willing to wait.
+#[tauri::command]
+pub async fn whole_file_subtitle_models() -> Vec<String> {
+    WHOLE_FILE_MODELS
+        .iter()
+        .filter(|(file, _)| super::find_model_path(file).is_some())
+        .map(|(_, label)| label.to_string())
+        .collect()
+}
+
 // Label and path of the model live mode would use right now, if any is installed.
 pub(crate) fn find_live_model() -> Option<(&'static str, String)> {
     LIVE_MODELS.iter().find_map(|(file, label)| {
@@ -301,6 +319,9 @@ pub async fn start_live_subtitles(
     // Transcribe to the end without waiting for the playhead, for lyrics prepared before a
     // song plays. Left out by the video player.
     whole_file: Option<bool>,
+    // With whole_file: the model to use (a label from whole_file_subtitle_models), when
+    // installed; otherwise the most accurate installed one.
+    model: Option<String>,
 ) -> Result<LiveSessionInfo, String> {
     // Checked before the file checks, to skip them, and after, so a start overtaken
     // meanwhile reports that rather than an error about a setting the viewer may have
@@ -320,7 +341,11 @@ pub async fn start_live_subtitles(
                 translate::check_installed(source, target)?;
             }
         }
-        let model = if whole_file == Some(true) { find_whole_file_model() } else { find_live_model() };
+        let model = if whole_file == Some(true) {
+            model.as_deref().and_then(find_whole_file_model_named).or_else(find_whole_file_model)
+        } else {
+            find_live_model()
+        };
         model.ok_or_else(|| "No Whisper model installed. Download one from the Settings page.".to_string())
     })();
 

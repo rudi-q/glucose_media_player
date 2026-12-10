@@ -2515,6 +2515,7 @@ pub fn run() {
             live_subtitles::start_live_subtitles,
             live_subtitles::live_subtitle_model,
             live_subtitles::whole_file_subtitle_model,
+            live_subtitles::whole_file_subtitle_models,
             hardware_check::run_hardware_check,
             hardware_check::cancel_hardware_check,
             translation_models::translation_models,

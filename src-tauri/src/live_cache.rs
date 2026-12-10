@@ -113,6 +113,9 @@ pub async fn load_live_cache(
     audio_stream_index: Option<i64>,
     language: String,
     translate_to: Option<String>,
+    // Return the cache whatever model made it; the caller judges it (the audio player's
+    // whole-song lyrics, which weigh a better model against the wait). Left out otherwise.
+    any_model: Option<bool>,
 ) -> Result<Option<LiveCacheData>, String> {
     crate::blocking(move || {
         let key = make_key(&video_path, audio_stream_index, &language, translate_to)?;
@@ -131,7 +134,9 @@ pub async fn load_live_cache(
         // accurate installed model (see find_whole_file_model) are kept, whatever live
         // mode prefers.
         let whole_file_model = super::live_subtitles::find_whole_file_model().map(|(label, _)| label);
-        if let (Some(cached), Some(current)) = (
+        if any_model == Some(true) {
+            // Judged by the caller.
+        } else if let (Some(cached), Some(current)) = (
             super::live_subtitles::model_rank(&file.model),
             super::live_subtitles::preferred_model().and_then(super::live_subtitles::model_rank),
         ) {

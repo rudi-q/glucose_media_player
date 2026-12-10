@@ -28,13 +28,35 @@
     getBeat?: () => number;
     // Shown when no lyric is ready for this moment: loading, listening, an error.
     status?: string | null;
-    // How far the lyrics are prepared, 0 to 1, shown as a bar under the status; null for
-    // none.
+    // While the song waits for its lyrics: how far through the wait it is, 0 to 1, shown
+    // as a ring with the status under it; null when it is not waiting.
     progress?: number | null;
+    // Seconds left of that wait, counted down in the ring; null while not yet known (the
+    // ring then spins).
+    countdown?: number | null;
   }
 
-  let { cues, words = [], originalCues = [], getTime, getBeat, status = null, progress = null }: Props =
-    $props();
+  let {
+    cues,
+    words = [],
+    originalCues = [],
+    getTime,
+    getBeat,
+    status = null,
+    progress = null,
+    countdown = null,
+  }: Props = $props();
+
+  // The wait ring: radius and circumference of its arc, in SVG units.
+  const RING_R = 26;
+  const RING_C = 2 * Math.PI * RING_R;
+
+  // "12" under a minute, "2:05" over.
+  function countdownText(secs: number): string {
+    const whole = Math.ceil(secs);
+    if (whole < 60) return String(whole);
+    return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
+  }
 
   interface Word {
     text: string;
@@ -277,6 +299,8 @@
   let items = $derived.by((): Item[] => {
     const now = tick;
     const out: Item[] = [];
+    // While the song waits for its lyrics, the wait ring has the stage to itself.
+    if (progress !== null) return out;
 
     if (current >= 0 && current < lines.length) {
       const prev = lines[current - 1];
@@ -292,9 +316,7 @@
     const i = lineIndexAt(now + LINE_LEAD_SECS);
     const at = i >= 0 ? lines[i] : null;
     const next = lines[i + 1];
-    // While lyrics are being prepared, the status and its progress bar have a place of
-    // their own (below), shown whether or not a line is up.
-    if (status && progress === null) {
+    if (status) {
       out.push({ kind: "status", key: "status", text: status });
     } else {
       // A break: the dots fill from the end of the last line to the start of the next.
@@ -390,11 +412,33 @@
   {/each}
 
   {#if progress !== null}
-    <div class="preparing">
-      {#if status}<p class="status">{status}</p>{/if}
-      <div class="status-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
-        <span style="width: {Math.max(2, progress * 100)}%"></span>
+    {@const known = countdown !== null}
+    <div class="preparing" role="status" aria-live="polite">
+      <div
+        class="ring"
+        class:spinning={!known}
+        role="progressbar"
+        aria-label="Lyrics wait"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={known ? Math.round(progress * 100) : undefined}
+      >
+        <svg viewBox="0 0 64 64" aria-hidden="true">
+          <circle class="ring-track" cx="32" cy="32" r={RING_R} />
+          <circle
+            class="ring-arc"
+            cx="32"
+            cy="32"
+            r={RING_R}
+            stroke-dasharray={RING_C}
+            stroke-dashoffset={known ? RING_C * (1 - Math.max(0.03, progress)) : RING_C * 0.75}
+          />
+        </svg>
+        {#if known && countdown! >= 0.5}
+          <span class="ring-count">{countdownText(countdown!)}</span>
+        {/if}
       </div>
+      {#if status}<p class="preparing-label">{status}</p>{/if}
     </div>
   {/if}
 </div>
@@ -482,31 +526,81 @@
     animation: status-breathe 2.4s ease-in-out infinite;
   }
 
-  /* Preparation progress: below the lines, so both can show at once. */
+  /* The wait: a ring counting down, where the lines go. */
   .preparing {
     position: absolute;
     left: 50%;
-    top: 74%;
-    transform: translateX(-50%);
-    text-align: center;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.85rem;
   }
 
-  .status-bar {
-    width: min(260px, 50vw);
-    height: 4px;
-    margin: 0.9rem auto 0;
-    border-radius: 2px;
-    background: rgba(255, 255, 255, 0.15);
-    overflow: hidden;
+  .ring {
+    position: relative;
+    width: clamp(56px, 5.5vw, 72px);
+    aspect-ratio: 1;
+    display: grid;
+    place-items: center;
   }
 
-  .status-bar span {
-    display: block;
+  .ring svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
     height: 100%;
-    border-radius: 2px;
-    background: hsl(var(--hue, 210), 95%, 70%);
-    box-shadow: 0 0 10px hsla(var(--hue, 210), 95%, 66%, 0.7);
-    transition: width 0.6s ease;
+    transform: rotate(-90deg);
+    overflow: visible;
+  }
+
+  .ring-track,
+  .ring-arc {
+    fill: none;
+    stroke-width: 2.5;
+  }
+
+  .ring-track {
+    stroke: rgba(255, 255, 255, 0.12);
+  }
+
+  .ring-arc {
+    stroke: hsl(var(--hue, 210), 95%, 72%);
+    stroke-linecap: round;
+    filter: drop-shadow(0 0 6px hsla(var(--hue, 210), 95%, 66%, 0.75));
+    transition: stroke-dashoffset 0.3s linear;
+  }
+
+  .ring.spinning svg {
+    animation: ring-spin 1.2s linear infinite;
+  }
+
+  .ring-count {
+    font-size: clamp(1.05rem, 1.6vw, 1.35rem);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: #fff;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.7);
+  }
+
+  .preparing-label {
+    margin: 0;
+    font-size: clamp(0.75rem, 1.1vw, 0.9rem);
+    font-weight: 500;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.7);
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.8);
+  }
+
+  @keyframes ring-spin {
+    from {
+      transform: rotate(-90deg);
+    }
+    to {
+      transform: rotate(270deg);
+    }
   }
 
   .dots {
@@ -570,8 +664,12 @@
       transition: opacity 0.15s linear;
     }
     .status,
-    .dots.waiting .dot {
+    .dots.waiting .dot,
+    .ring.spinning svg {
       animation: none;
+    }
+    .ring-arc {
+      transition: none;
     }
   }
 </style>

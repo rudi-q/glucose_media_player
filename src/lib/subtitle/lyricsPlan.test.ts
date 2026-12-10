@@ -1,0 +1,140 @@
+import { describe, expect, it } from 'vitest';
+import {
+  estimateSpeed,
+  formatWait,
+  parsePatience,
+  parseSpeedTable,
+  planModel,
+  projectedWait,
+  recordChunk,
+  recordStartup,
+  uncovered,
+} from './lyricsPlan';
+
+const MODELS = ['large-v3-turbo', 'small', 'base'];
+
+describe('uncovered', () => {
+  it('counts the audio not yet transcribed', () => {
+    expect(uncovered([], 0, 100)).toBe(100);
+    expect(uncovered([[20, 50]], 0, 100)).toBe(70);
+    expect(uncovered([[0, 40], [60, 200]], 30, 100)).toBe(20);
+    expect(uncovered([[0, 40]], 50, 40)).toBe(0);
+  });
+});
+
+describe('projectedWait', () => {
+  const base = { duration: 240, playhead: 0, from: 0, ranges: [] as [number, number][], startSecs: 0 };
+
+  it('is near zero when the worker is much faster than the song', () => {
+    // First chunk: 20 s of audio at 10x is 2 s, with the safety margin a little more.
+    const wait = projectedWait({ ...base, x: 10 });
+    expect(wait).toBeGreaterThan(2);
+    expect(wait).toBeLessThan(5);
+  });
+
+  it('waits for the difference when the worker is slower than the song', () => {
+    // 240 s at 0.5x takes 480 s (552 s with the safety margin); the song lasts 240 s.
+    const wait = projectedWait({ ...base, x: 0.5 });
+    expect(wait).toBeGreaterThan(240);
+    expect(wait).toBeLessThan(340);
+  });
+
+  it('is zero when everything is transcribed', () => {
+    expect(projectedWait({ ...base, x: 0.5, ranges: [[0, 240]] })).toBe(0);
+  });
+
+  it('counts the loading time', () => {
+    expect(projectedWait({ ...base, x: 10, startSecs: 5 })).toBeGreaterThan(projectedWait({ ...base, x: 10 }) + 4.9);
+  });
+
+  it('is never ready without a duration or speed', () => {
+    expect(projectedWait({ ...base, duration: 0, x: 4 })).toBe(Infinity);
+    expect(projectedWait({ ...base, x: 0 })).toBe(Infinity);
+  });
+});
+
+describe('estimateSpeed', () => {
+  it('uses a guess for small until something is measured', () => {
+    expect(estimateSpeed('small', {}).x).toBe(4);
+    expect(estimateSpeed('large-v3-turbo', {}).x).toBe(1);
+  });
+
+  it('scales from a measured model', () => {
+    const table = { small: { x: 8, startMs: 1000 } };
+    expect(estimateSpeed('small', table)).toEqual({ x: 8, startSecs: 1 });
+    expect(estimateSpeed('large-v3-turbo', table).x).toBe(2);
+  });
+});
+
+describe('recordChunk and recordStartup', () => {
+  it('learns a speed and moves towards new measurements', () => {
+    let t = recordChunk({}, 'small', 20, 5000);
+    expect(t.small.x).toBe(4);
+    t = recordChunk(t, 'small', 20, 2500);
+    expect(t.small.x).toBeGreaterThan(4);
+    expect(t.small.x).toBeLessThan(8);
+    t = recordStartup(t, 'small', 4000);
+    expect(t.small.startMs).toBeGreaterThan(2500);
+  });
+
+  it('ignores chunks too short to time', () => {
+    expect(recordChunk({}, 'small', 0.2, 100)).toEqual({});
+  });
+});
+
+describe('planModel', () => {
+  const song = { duration: 240, playhead: 0, from: 0, ranges: [] as [number, number][] };
+  // large plays at 0.6x, small at 6x, base at 15x here.
+  const table = {
+    'large-v3-turbo': { x: 0.6, startMs: 5000 },
+    small: { x: 6, startMs: 1500 },
+    base: { x: 15, startMs: 800 },
+  };
+
+  it('takes the most accurate model with no limit', () => {
+    expect(planModel({ ...song, models: MODELS, patience: null, table })?.model).toBe('large-v3-turbo');
+  });
+
+  it('drops to a faster model when the best would take too long', () => {
+    const plan = planModel({ ...song, models: MODELS, patience: 30, table })!;
+    expect(plan.model).toBe('small');
+    expect(plan.wait).toBeLessThanOrEqual(30);
+  });
+
+  it('takes the fastest when nothing fits', () => {
+    const slow = { ...table, small: { x: 0.5, startMs: 1500 }, base: { x: 0.9, startMs: 800 } };
+    expect(planModel({ ...song, models: MODELS, patience: 10, table: slow })?.model).toBe('base');
+  });
+
+  it('keeps the best model when the song is already mostly transcribed', () => {
+    const plan = planModel({ ...song, ranges: [[0, 230]], from: 230, models: MODELS, patience: 30, table })!;
+    expect(plan.model).toBe('large-v3-turbo');
+  });
+
+  it('needs models and a duration', () => {
+    expect(planModel({ ...song, models: [], patience: 30, table })).toBeNull();
+    expect(planModel({ ...song, duration: 0, models: MODELS, patience: 30, table })).toBeNull();
+  });
+});
+
+describe('parsing', () => {
+  it('reads patience', () => {
+    expect(parsePatience(null)).toBeUndefined();
+    expect(parsePatience('any')).toBeNull();
+    expect(parsePatience('30')).toBe(30);
+    expect(parsePatience('31')).toBeUndefined();
+  });
+
+  it('reads a speed table and drops bad entries', () => {
+    expect(parseSpeedTable('{"small":{"x":4,"startMs":900},"bad":{"x":-1,"startMs":0}}')).toEqual({
+      small: { x: 4, startMs: 900 },
+    });
+    expect(parseSpeedTable('nope')).toEqual({});
+  });
+
+  it('formats waits', () => {
+    expect(formatWait(0.2)).toBe('now');
+    expect(formatWait(7.2)).toBe('~8s');
+    expect(formatWait(150)).toBe('~3 min');
+  });
+});
