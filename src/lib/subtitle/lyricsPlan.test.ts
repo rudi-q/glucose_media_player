@@ -8,19 +8,9 @@ import {
   projectedWait,
   recordChunk,
   recordStartup,
-  uncovered,
 } from './lyricsPlan';
 
 const MODELS = ['large-v3-turbo', 'small', 'base'];
-
-describe('uncovered', () => {
-  it('counts the audio not yet transcribed', () => {
-    expect(uncovered([], 0, 100)).toBe(100);
-    expect(uncovered([[20, 50]], 0, 100)).toBe(70);
-    expect(uncovered([[0, 40], [60, 200]], 30, 100)).toBe(20);
-    expect(uncovered([[0, 40]], 50, 40)).toBe(0);
-  });
-});
 
 describe('projectedWait', () => {
   const base = { duration: 240, playhead: 0, from: 0, ranges: [] as [number, number][], startSecs: 0 };
@@ -45,6 +35,33 @@ describe('projectedWait', () => {
 
   it('counts the loading time', () => {
     expect(projectedWait({ ...base, x: 10, startSecs: 5 })).toBeGreaterThan(projectedWait({ ...base, x: 10 }) + 4.9);
+  });
+
+  it('counts whole chunks the worker transcribes before it can skip cached lyrics', () => {
+    // The worker does all of 20-40 before skipping past 25-240: 6 + 1.15 * 20 / 0.5 = 52 s.
+    const wait = projectedWait({ ...base, x: 0.5, startSecs: 6, playhead: 20, from: 20, ranges: [[0, 20], [25, 240]] });
+    expect(wait).toBeGreaterThan(52);
+    expect(wait).toBeLessThan(54);
+  });
+
+  it('waits for the chunk under way even when its time is up', () => {
+    const inProgress = { start: 100, end: 120, elapsedSecs: 60 };
+    const wait = projectedWait({
+      ...base,
+      x: 2,
+      playhead: 101,
+      from: 120,
+      ranges: [[0, 100], [110, 240]],
+      inProgress,
+    });
+    // Due now by the estimate, so the song may play: the player also checks that the
+    // lyrics at the playhead have arrived before it does.
+    expect(wait).toBe(0);
+    expect(projectedWait({ ...base, x: 2, playhead: 101, from: 120, ranges: [[0, 100], [110, 240]], inProgress: { ...inProgress, elapsedSecs: 5 } })).toBeGreaterThan(5);
+  });
+
+  it('is never ready where nothing will transcribe', () => {
+    expect(projectedWait({ ...base, x: 4, playhead: 10, from: 50 })).toBe(Infinity);
   });
 
   it('is never ready without a duration or speed', () => {

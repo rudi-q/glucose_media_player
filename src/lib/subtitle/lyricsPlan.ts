@@ -125,51 +125,82 @@ export function parseSpeedTable(raw: string | null): SpeedTable {
   }
 }
 
-// Seconds of audio in [from, to) not yet transcribed.
-export function uncovered(ranges: CoveredRange[], from: number, to: number): number {
-  if (to <= from) return 0;
-  let covered = 0;
-  for (const [s, e] of ranges) covered += Math.max(0, Math.min(e, to) - Math.max(s, from));
-  return Math.max(0, to - from - covered);
-}
-
-function coveredAt(ranges: CoveredRange[], time: number): boolean {
-  return ranges.some(([s, e]) => time >= s && time < e);
-}
-
 export interface WaitInput {
   duration: number;
   // Where the song plays from once it starts.
   playhead: number;
-  // Where the worker is (or will start): it works forward from here, skipping what is
-  // transcribed already.
+  // Where the worker's next chunk starts (or the worker will start).
   from: number;
   ranges: CoveredRange[];
   // Seconds of audio per second of work.
   x: number;
   // Seconds before the worker's next chunk is under way (loading the model, say).
   startSecs: number;
+  // The chunk the worker is part way through, if any: `from` is then where it ends.
+  inProgress?: { start: number; end: number; elapsedSecs: number } | null;
+}
+
+// A worker restarting past a cached stretch: FFmpeg starts again (the model stays loaded).
+const RESTART_SECS = 0.5;
+
+// When the worker will have the lyrics of each stretch of audio. It works in chunks of
+// CHUNK_SECS, transcribing a chunk whole even where part of it is cached already, and
+// skips a cached stretch only once a chunk ends inside it (handleLiveChunk in the audio
+// player restarts it past that stretch).
+function workerSchedule(input: WaitInput): { start: number; end: number; ready: number }[] {
+  const { duration, from, ranges, x, startSecs, inProgress } = input;
+  const out: { start: number; end: number; ready: number }[] = [];
+  let pos = from;
+  let t = startSecs;
+  if (inProgress) {
+    const left = Math.max(0, (SAFETY * (inProgress.end - inProgress.start)) / x - inProgress.elapsedSecs);
+    t = left;
+    out.push({ start: inProgress.start, end: inProgress.end, ready: t });
+  }
+  while (pos < duration - 0.01) {
+    const cached = ranges.find(([s, e]) => pos >= s && pos < e);
+    if (cached) {
+      pos = cached[1];
+      t += RESTART_SECS;
+      continue;
+    }
+    const end = Math.min(pos + CHUNK_SECS, duration);
+    t += (SAFETY * (end - pos)) / x;
+    out.push({ start: pos, end, ready: t });
+    pos = end;
+  }
+  return out;
+}
+
+// The first moment from `time` on that is not transcribed.
+function firstMissing(ranges: CoveredRange[], time: number): number {
+  let t = time;
+  for (;;) {
+    const range = ranges.find(([s, e]) => t >= s && t < e);
+    if (!range) return t;
+    t = range[1];
+  }
 }
 
 // How long the song has to wait (seconds) before it can play from `playhead` to the end
 // without overtaking its lyrics. 0 when it can play now.
 export function projectedWait(input: WaitInput): number {
-  const { duration, playhead, from, ranges, x, startSecs } = input;
+  const { duration, playhead, ranges, x } = input;
   if (!(duration > 0) || !(x > 0)) return Infinity;
-  // The lyrics at `p` are ready once the worker has finished the chunk holding it; the
-  // song gets there `p - playhead` seconds after it starts. The wait covers the worst p.
-  const readyAt = (p: number) =>
-    coveredAt(ranges, p) ? 0 : startSecs + (SAFETY * uncovered(ranges, from, Math.min(p + CHUNK_SECS, duration))) / x;
+  const end = duration - 0.5;
+  const chunks = workerSchedule(input);
+  // The lyrics of a chunk all arrive together, so within it the song is closest to
+  // overtaking at the first moment still missing. The wait covers the worst of those.
   let wait = 0;
-  const check = (p: number) => {
-    if (p < playhead || p >= duration - 0.5) return;
-    wait = Math.max(wait, readyAt(p) - (p - playhead));
-  };
-  for (let p = playhead; p < duration; p += 1) check(p);
-  for (const [s, e] of ranges) {
-    check(s);
-    check(e);
+  let missing = firstMissing(ranges, playhead);
+  for (const chunk of chunks) {
+    if (missing >= end) break;
+    if (chunk.end <= missing) continue;
+    if (chunk.start > missing) return Infinity; // Nothing will transcribe it.
+    wait = Math.max(wait, chunk.ready - (missing - playhead));
+    missing = firstMissing(ranges, chunk.end);
   }
+  if (missing < end) return Infinity;
   return wait > 0 ? wait + MARGIN_SECS : 0;
 }
 

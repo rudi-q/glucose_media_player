@@ -262,30 +262,30 @@
   let waitingWhole = $derived(lyricsOn && lyricsMode === 'whole' && lyricsHold && !liveError);
 
   // How long until whole-song lyrics can stay ahead of the song from where it is: the
-  // worker's position and speed against the rest of the song (lyricsPlan.ts). The chunk
-  // under way counts as done in proportion to the time it has had.
+  // worker's position and speed against the rest of the song (lyricsPlan.ts), counting
+  // the time the chunk under way has had.
   function wholeSongWait(): number {
     if (!audioEl || !(duration > 0) || liveLoading) return Infinity;
     if (liveState === 'done') return lyricsReadyAt(audioEl.currentTime) ? 0 : Infinity;
     const speed = estimateSpeed(workerModel || plannedModel, lyricsSpeeds);
     const now = performance.now();
-    let from = liveWorkerPos;
     let startSecs = 0;
+    let inProgress = null;
     if (!sessionStarted) {
       const asked = sessionAskedAt ? (now - sessionAskedAt) / 1000 : 0;
       const loaded = loadedModel !== '' && loadedModel === (workerModel || plannedModel);
       startSecs = Math.max(0, (loaded ? Math.min(speed.startSecs, 1) : speed.startSecs) - asked);
     } else if (chunkStartedAt) {
-      const done = ((now - chunkStartedAt) / 1000) * speed.x;
-      from = chunkStart + Math.min(done, (chunkEnd - chunkStart) * 0.9);
+      inProgress = { start: chunkStart, end: chunkEnd, elapsedSecs: (now - chunkStartedAt) / 1000 };
     }
     return projectedWait({
       duration,
       playhead: audioEl.currentTime,
-      from,
+      from: inProgress ? chunkEnd : liveWorkerPos,
       ranges: liveRanges,
       x: speed.x,
       startSecs,
+      inProgress,
     });
   }
 
@@ -342,7 +342,8 @@
     if (lyricsOn && !liveError && liveState !== 'error') {
       // Whole-song lyrics: once waiting, the song starts again when the worker will stay
       // ahead of it to the end; while playing, it stops only where lyrics are missing.
-      if (lyricsMode === 'whole') wait = lyricsHold ? wholeSongWait() > 0 : !lyricsReadyAt(time);
+      // The forecast alone never starts it: the lyrics where it is must be in.
+      if (lyricsMode === 'whole') wait = lyricsHold ? wholeSongWait() > 0 || !lyricsReadyAt(time) : !lyricsReadyAt(time);
       else if (lyricsMode === 'wait' && liveState !== 'done') {
         // Once waiting, resume only with some lyrics in hand; while playing, stop only
         // where there are none.
@@ -715,7 +716,10 @@
         model: lyricsMode === 'whole' && plannedModel ? plannedModel : null,
       });
       if (!lyricsOn || liveKey !== key || liveSession !== info.session_id) return;
-      liveModel = info.model;
+      // Lyrics kept from a less accurate model keep its name, so they are saved as what
+      // they are and a later plan can still make them again with a better one.
+      const keptWeaker = liveRanges.length > 0 && !!liveModel && accuracyRank(liveModel) > accuracyRank(info.model);
+      if (!keptWeaker) liveModel = info.model;
       workerModel = info.model;
       invoke('update_live_subtitles_playhead', { time: audioEl?.currentTime ?? time }).catch(() => {});
     } catch (err) {
