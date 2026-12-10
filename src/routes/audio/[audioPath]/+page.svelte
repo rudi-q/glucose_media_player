@@ -138,6 +138,7 @@
   }
   let lyricsMode = $state<LyricsMode>(readLyricsMode());
   let showLyricsMenu = $state(false);
+  let lyricsButton: HTMLButtonElement | undefined = $state();
   // The model whole-song lyrics use: the most accurate one installed (from the last check).
   let wholeSongModel = '';
   // True while the player has paused the song itself to wait for lyrics; only then does
@@ -273,8 +274,17 @@
   }
 
   // Picks a mode from the lyrics menu, turning lyrics on if they were off.
-  async function chooseLyricsMode(mode: LyricsMode | 'off') {
+  // Closes the lyrics menu. A focused menu item is about to go: focus goes back to the
+  // lyrics button, so it does not fall to the page (where Escape would leave the player).
+  function closeLyricsMenu() {
+    if (document.activeElement instanceof HTMLElement && document.activeElement.closest('.lyrics-menu')) {
+      lyricsButton?.focus();
+    }
     showLyricsMenu = false;
+  }
+
+  async function chooseLyricsMode(mode: LyricsMode | 'off') {
+    closeLyricsMenu();
     if (mode === 'off') {
       // Also cancels a turn-on still waiting on its model check.
       lyricsIntent++;
@@ -1048,7 +1058,7 @@
     // focuses the lyrics button), before the guard below ignores keys on controls.
     if (e.key === 'Escape' && showLyricsMenu) {
       e.preventDefault();
-      showLyricsMenu = false;
+      closeLyricsMenu();
       return;
     }
 
@@ -1665,6 +1675,7 @@
           <div class="lyrics-control">
             <button
                     class="control-button"
+                    bind:this={lyricsButton}
                     class:active={lyricsOn}
                     onclick={() => { showLyricsMenu = !showLyricsMenu; }}
                     data-tooltip={showLyricsMenu ? undefined : 'Lyrics (C)'}
