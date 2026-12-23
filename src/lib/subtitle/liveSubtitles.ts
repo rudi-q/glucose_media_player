@@ -8,6 +8,8 @@ export interface LiveSubtitleChunk {
   cues: VttCue[];
   // The untranslated cues when `cues` are a translation, else empty.
   original_cues: VttCue[];
+  // Every word with Whisper's timing, in the spoken language (for word-by-word lyrics).
+  words?: VttCue[];
 }
 
 export interface LiveSubtitleStatus {
@@ -62,6 +64,8 @@ export interface LiveCacheData {
   ranges: CoveredRange[];
   cues: VttCue[];
   original_cues: VttCue[];
+  // Word timings; empty in caches written before they were kept, or by the video player.
+  words?: VttCue[];
 }
 
 // Gaps up to this size between ranges are treated as contiguous, so float rounding
