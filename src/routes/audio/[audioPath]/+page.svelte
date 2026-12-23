@@ -219,6 +219,10 @@
   let liveStartWhenReady = false;
   let livePlayheadSentAt = 0;
   let liveDirty = false;
+  // While whole-song lyrics are made again with a better model: how much of the song the
+  // saved ones covered. They stay saved until the new ones cover as much, so stopping
+  // part way never leaves a shorter transcript in their place.
+  let upgradeFloor = 0;
   let liveSaveTimer: ReturnType<typeof setTimeout> | null = null;
   // Whether this player ever started a session, so closing it releases the model.
   let liveUsed = false;
@@ -400,6 +404,11 @@
     const id = setInterval(tick, 250);
     return () => clearInterval(id);
   });
+
+  // Seconds of the song transcribed.
+  function coveredSecs(ranges: CoveredRange[]): number {
+    return ranges.reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0);
+  }
 
   // The first moment from the start of the song that is not transcribed yet.
   function firstLyricsGap(): number {
@@ -612,6 +621,7 @@
   // is still missing from `time` onward.
   async function loadLiveSession(key: LiveCacheKey, time: number) {
     liveSession = 0;
+    upgradeFloor = 0;
     liveLoading = true;
     // Nothing is known about this song's lyrics yet; the last song's "done" or error must
     // not let it start before its own are ready.
@@ -681,9 +691,10 @@
   function planWholeSongModel() {
     const { plan, redo } = wholeSongPlan();
     if (redo) {
-      // Saved first, so turning lyrics off before the better model gets far still finds
-      // them next time.
+      // Saved first, and kept until the better model's lyrics cover as much (see
+      // flushLiveCache), so stopping before then still finds them next time.
       flushLiveCache();
+      upgradeFloor = coveredSecs(liveRanges);
       liveCues = [];
       liveOriginalCues = [];
       liveWords = [];
@@ -848,6 +859,10 @@
     }
     const model = liveModel || livePreferredModel;
     if (!liveKey || !liveDirty || !model) return;
+    if (upgradeFloor > 0) {
+      if (coveredSecs(liveRanges) < upgradeFloor - 0.5) return;
+      upgradeFloor = 0;
+    }
     const key = liveKey;
     liveDirty = false;
     invoke('save_live_cache', {

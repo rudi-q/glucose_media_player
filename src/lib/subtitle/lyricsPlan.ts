@@ -9,15 +9,16 @@
 
 import type { CoveredRange } from './liveSubtitles';
 
-// How far the worker gets with each chunk, planned low. It reads WINDOW_SECS (20 s) at a
-// time (src-tauri/src/live_subtitles.rs) but cuts at the quietest moment of the last
-// CUT_SEARCH_SECS (3 s), and goes back to the start of a line the cut runs through, so a
-// chunk can end well short of 20 s. A line's lyrics arrive when the chunk holding it is
-// done. The speed is measured per second of audio a chunk covers, so planning short
-// chunks moves where they end, not how much work the song takes.
-const CHUNK_ADVANCE_SECS = 15;
+// The worker reads WINDOW_SECS (20 s) of audio at a time (src-tauri/src/live_subtitles.rs)
+// and transcribes it, then cuts at the quietest moment of its last CUT_SEARCH_SECS (3 s)
+// and goes back to the start of a line the cut runs through, so a chunk can end well
+// short of 20 s. A chunk is planned as the work of a whole window that gets only
+// CHUNK_ADVANCE_SECS further; together that keeps a margin (about a quarter) on top of
+// the measured speed. The last stretch of a song, up to a window, is one chunk.
+const CHUNK_WORK_SECS = 20;
+const CHUNK_ADVANCE_SECS = 16;
 // Transcription times vary from chunk to chunk; plan as if it were this much slower.
-const SAFETY = 1.15;
+const SAFETY = 1.05;
 // And keep this much in hand (seconds), so a slow chunk near the start does not stop the song.
 const MARGIN_SECS = 1;
 
@@ -148,7 +149,7 @@ export interface WaitInput {
 const RESTART_SECS = 0.5;
 
 // When the worker will have the lyrics of each stretch of audio. It works in chunks (see
-// CHUNK_ADVANCE_SECS), transcribing a chunk whole even where part of it is cached already, and
+// CHUNK_WORK_SECS), transcribing a chunk whole even where part of it is cached already, and
 // skips a cached stretch only once a chunk ends inside it (handleLiveChunk in the audio
 // player restarts it past that stretch).
 function workerSchedule(input: WaitInput): { start: number; end: number; ready: number }[] {
@@ -168,8 +169,9 @@ function workerSchedule(input: WaitInput): { start: number; end: number; ready: 
       t += RESTART_SECS;
       continue;
     }
-    const end = Math.min(pos + CHUNK_ADVANCE_SECS, duration);
-    t += (SAFETY * (end - pos)) / x;
+    const last = duration - pos <= CHUNK_WORK_SECS;
+    const end = last ? duration : pos + CHUNK_ADVANCE_SECS;
+    t += (SAFETY * (last ? duration - pos : CHUNK_WORK_SECS)) / x;
     out.push({ start: pos, end, ready: t });
     pos = end;
   }

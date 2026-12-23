@@ -23,10 +23,10 @@ describe('projectedWait', () => {
   });
 
   it('waits for the difference when the worker is slower than the song', () => {
-    // 240 s at 0.5x takes 480 s (552 s with the safety margin); the song lasts 240 s.
+    // 240 s at 0.5x takes 480 s, planned with a margin; the song lasts 240 s.
     const wait = projectedWait({ ...base, x: 0.5 });
     expect(wait).toBeGreaterThan(240);
-    expect(wait).toBeLessThan(340);
+    expect(wait).toBeLessThan(420);
   });
 
   it('is zero when everything is transcribed', () => {
@@ -38,11 +38,13 @@ describe('projectedWait', () => {
   });
 
   it('counts whole chunks the worker transcribes before it can skip cached lyrics', () => {
-    // The worker does a whole chunk (planned as 15 s) before skipping past 25-240:
-    // 6 + 1.15 * 15 / 0.5 = 40.5 s, not just the 5 s gap.
+    // The worker does a whole 20 s window before skipping past 25-240:
+    // 6 + 1.05 * 20 / 0.5 = 48 s, not just the 5 s gap.
     const wait = projectedWait({ ...base, x: 0.5, startSecs: 6, playhead: 20, from: 20, ranges: [[0, 20], [25, 240]] });
-    expect(wait).toBeGreaterThan(40.5);
-    expect(wait).toBeLessThan(42);
+    expect(wait).toBeGreaterThan(48);
+    expect(wait).toBeLessThan(50);
+    // So a faster model that only just covers the gap does not fit 30 s either.
+    expect(projectedWait({ ...base, x: 0.8, startSecs: 6, playhead: 20, from: 20, ranges: [[0, 20], [25, 240]] })).toBeGreaterThan(30);
   });
 
   it('plans chunks short, since the worker can cut one before 20 s', () => {
